@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "likenessforge"
-version = "0.4.6"
+version = "0.4.7"
 description = "Local facial-likeness repair and identity LoRA training. https://kieransimkin.co.uk/danceflow/"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -84,7 +84,7 @@ all = [
 dev = ["pytest>=8", "ruff>=0.17,<0.18", "build>=1.2", "twine>=6"]
 
 [project.urls]
-Homepage = "https://kieransimkin.co.uk/"
+Homepage = "https://kieransimkin.co.uk/danceflow/likenessforge/"
 "DanceFlow ecosystem" = "https://kieransimkin.co.uk/danceflow/"
 Repository = "https://github.com/kieransimkin/LikenessForge"
 Issues = "https://github.com/kieransimkin/LikenessForge/issues"
