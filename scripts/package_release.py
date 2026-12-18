@@ -15,4 +15,4 @@ assets = {p.name: {"sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "bytes"
 assert len(assets) == 2, "Release requires exactly its tested wheel and source distribution"
 (dist / "SHA256SUMS.txt").write_text("".join(f'{v["sha256"]}  {k}\n' for k, v in assets.items()), encoding="utf-8")
 (dist / "package-manifest.json").write_text(json.dumps({"version": version, "sourceCommit": commit,
-    "website": "https://kieransimkin.co.uk/danceflow/", "assets": assets}, indent=2) + "\n", encoding="utf-8")
+    "website": "https://kieransimkin.co.uk/danceflow/likenessforge/", "assets": assets}, indent=2) + "\n", encoding="utf-8")
