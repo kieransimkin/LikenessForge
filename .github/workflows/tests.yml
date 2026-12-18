@@ -146,7 +146,7 @@ jobs:
           cat > release-notes.md <<EOF
           Local facial-likeness repair and identity LoRA training in the DanceFlow ecosystem.
 
-          Website: https://kieransimkin.co.uk/danceflow/
+          Website: https://kieransimkin.co.uk/danceflow/likenessforge/
 
           See the tagged README for supported capabilities and setup. Source: $GITHUB_SHA
 
