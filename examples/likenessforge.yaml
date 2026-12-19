@@ -1,4 +1,4 @@
-# Matching SD 1.5 repair/training routes, both executed by RasterMoves 0.8.1.
+# Matching SD 1.5 repair/training routes, executed by the pinned RasterMoves 0.9.0 source.
 plugins:
   detector:
     name: opencv-yunet
@@ -25,4 +25,5 @@ negative_prompt: "different person, distorted face, asymmetry, extra eyes, waxy 
 
 # For Klein select flux2-klein-4b-lowvram + flux2-klein-lora,
 # use steps: 4, guidance: 1.0, remove strength and set negative_prompt: "".
-# Extra reference images and the old bnb4 profile are unsupported by this backend.
+# Add ordered references with --reference; Klein needs no reference adapter or scale.
+# The old bnb4 profile remains unsupported. See conditioned-repair.yaml for SD guides.

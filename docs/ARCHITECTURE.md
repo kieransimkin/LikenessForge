@@ -7,7 +7,7 @@ LikenessForge separates face preparation and composition from generation. Its fo
 3. **Modifier:** receives the prepared RGB crop, mask, prompt, identity adapter, seed and settings. Every built-in modifier delegates generation to `rastermoves.diffusion.render`.
 4. **Trainer:** receives prepared face crops and the training request. Every built-in trainer uses RasterMoves' dataset and training APIs.
 
-The integration targets released RasterMoves 0.8.1. LikenessForge contains no parallel built-in Diffusers inference engine or downloaded DreamBooth trainer. Existing plugin names and old modifier/trainer module imports remain compatibility routes to the new adapters.
+The integration pins RasterMoves 0.9.0 source commit `e9bdd607e2c1d3bedfdd52635dc44eae2faea924`, with the source archive checksum in `uv.lock`. The newest verified stable release at integration time is 0.8.1; the newer source is required for its public conditioning API. LikenessForge contains no parallel built-in Diffusers inference engine or downloaded DreamBooth trainer. Existing plugin names and old modifier/trainer module imports remain compatibility routes to the new adapters.
 
 ## Repair data flow
 
@@ -15,7 +15,17 @@ The integration targets released RasterMoves 0.8.1. LikenessForge contains no pa
 
 RasterMoves owns model selection, pinned acquisition, LoRA compatibility checks, precision/offload, diffusion sampling and generated image reconstruction. LikenessForge maps RasterMoves progress into shared status events and retains diagnostics alongside its verbose trace. It resizes the returned crop into source coordinates and applies dilation, Gaussian feathering and merge opacity. The crop is never pasted as a rectangle.
 
-The released Klein recipe has fixed guidance 1, no strength or text negative prompt, and no additional reference-image argument. The frontends select supported defaults; an explicitly unsupported request fails before rendering. Extra reference images are not flattened into an invented contact sheet or silently ignored. The request type retains that field for third-party plugins which support it.
+The Klein recipe has fixed guidance 1, no strength or text negative prompt, and accepts up to eight ordered additional reference images. The source crop is first; references keep their own framing. SD routes select a matching Plus Face adapter by default when reference images are present, with an optional matching Plus variant and reference scale. Model-family and capability errors fail before generation. Klein accepts neither ControlNet nor IP-Adapter settings.
+
+## Conditioning geometry and ownership
+
+`conditioning.py` translates JSON-safe guide mappings into canonical RasterMoves `ControlNetSelection` values. Model IDs, publishers and validators come from RasterMoves's catalogue. Full-scene guides are validated before expensive processing, EXIF-oriented and checked against the source dimensions. Every candidate applies the same `crop_box` and `ImageOps.fit` geometry as its source face. Prepared maps use nearest-neighbour sampling; Canny photographs use Lanczos, with preprocessing itself performed by RasterMoves after its final working resize.
+
+`ModifyRequest.control_images` carries the prepared guide crops independently of its ordered `reference_images`. The modifier passes both collections through the public `render` arguments and puts only settings in `DiffusionOptions`. Workflows close their owned guide copies and preserve caller-owned inputs. References do not receive source crop coordinates. Early compatibility validation uses no image generation or neural framework loading.
+
+Repair sweeps re-crop each guide from its full-scene copy for each margin. Training sweeps use the same explicit conditioning on every holdout repair; they do not implicitly recycle training photographs as reference guidance. Wizard manifests and verbose traces retain settings and image dimensions without embedding pixel arrays. File-based output checks include guide/reference inputs and existing hardlinks.
+
+Automatic CUDA SD offload becomes sequential when ControlNet/IP-Adapter inputs are selected. Ordinary SD repair retains model offload; explicit profiles remain available and CPU/MPS do not use CUDA hooks. More models/encoders increase memory use; no 8 GB fit guarantee is inferred.
 
 ## Identity LoRA data flow
 
@@ -33,11 +43,11 @@ Both wizards reuse these same owners. Repair sweeps call the modifier for every 
 
 `ModelStore` resolves the owning LikenessForge project. The integration passes `models/` explicitly to RasterMoves, whose pipeline downloads use `models/diffusion-hub/`; detector/segmenter and legacy Hugging Face assets remain in `models/huggingface/`. RasterMoves places imported datasets, checkpoint state and completed run records in the sibling `training/` directory. Both locations and the output/debug paths must remain private and excluded from distributions.
 
-The setup command, GUI model setup and runtime call the same acquisition owner. RasterMoves validates selected pinned files and GGUF assets. Readiness checks inspect cached evidence without starting inference or downloading weights. `ModelProgress` stays independent of Qt; it carries model/file lifecycle and RasterMoves progress messages to the frontends.
+The setup command, GUI model setup and runtime call the same acquisition owner. Setup and cache status explicitly cover the base pipeline and GGUF assets only. RasterMoves acquires and verifies the selected ControlNet/IP-Adapter components on first generation, honoring offline mode, progress and cancellation. Readiness checks inspect cached evidence without starting inference or downloading weights. `ModelProgress` stays independent of Qt; it carries model/file lifecycle and RasterMoves progress messages to the frontends.
 
 ## Desktop GUI
 
-`likenessforge.gui` constructs plugins and invokes `RepairWorkflow`/`TrainingWorkflow` in `TaskThread` workers. The four tabs are Train likeness LoRA, Training wizard, Repair photograph and Repair wizard. Selection changes update supported inference controls, matching trainer/modifier hints and model status. Training references remain available; additional inference references are disabled for the built-in RasterMoves routes.
+`likenessforge.gui` constructs plugins and invokes `RepairWorkflow`/`TrainingWorkflow` in `TaskThread` workers. The four tabs are Train likeness LoRA, Training wizard, Repair photograph and Repair wizard. Selection changes update supported inference controls, matching trainer/modifier hints and model status. Ordered identity references and a Qt conditioning editor are available for repair, repair sweeps and training validation. The editor filters available models, keeps explicit ordering/settings, and snapshots the user's choices before starting a worker. Existing incompatible selections are preserved for correction instead of being silently lost when switching model families.
 
 RasterMoves render calls retain its local VibeFlow bitmap events for working/inference/final crop stages. Those events are distinct from LikenessForge's final composited image and may be displayed or archived by the connected tray. `VIBEFLOW_AUTOSTART=0` prevents automatic tray launch; it does not disable publication.
 
@@ -56,6 +66,6 @@ A CLI/config plugin name can also be `some.module:ClassName`. External plugins r
 
 ## Bootstrap and verification
 
-`.python-version` pins the default interpreter. The shell, PowerShell and batch launchers bootstrap `uv`, install Python, sync the `all` extra and launch the GUI. RasterMoves' released refinement dependency set owns the Diffusers/Transformers versions for both generation and training; the conflicting former LikenessForge pins are removed together.
+`.python-version` pins the default interpreter. The shell, PowerShell and batch launchers bootstrap `uv`, install Python, sync the `all` extra and launch the GUI. RasterMoves' pinned refinement dependency set owns the Diffusers/Transformers versions for both generation and training. Inference extras use its `controlnet` extra for the canonical Canny dependency as well.
 
 Synthetic tests exercise adapter delegation, model and LoRA validation, progress, wizard routing and masked composition. Offscreen Qt tests cover frontends without models. Packaging checks exclude private assets and validate installed entry points. These checks do not establish GPU memory fit, physical GUI behaviour or likeness quality.

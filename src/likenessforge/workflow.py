@@ -8,6 +8,13 @@ from pathlib import Path
 
 from PIL import Image
 
+from likenessforge.conditioning import (
+    conditioning_metadata,
+    control_image_inputs,
+    crop_control_images,
+    load_rgb_image,
+    validate_output_paths,
+)
 from likenessforge.config import validate_modifier_inputs, validate_training_pair
 from likenessforge.debug import DebugSink
 from likenessforge.image_ops import (
@@ -222,7 +229,7 @@ class RepairWorkflow:
         return faces
 
     def _prepare_subject(self, image: Image.Image, face_selector: str | int):
-        image = image.convert("RGB")
+        image = load_rgb_image(image)
         self.debug.image("original", image)
         faces = self.inspect_faces(image)
         face = select_face(faces, face_selector)
@@ -250,7 +257,9 @@ class RepairWorkflow:
         reference_images: list[Image.Image] | None,
         modifier_options: dict | None,
         debug_prefix: str = "",
+        control_images: list[Image.Image] | None = None,
     ) -> Image.Image:
+        settings = {**getattr(self.modifier, "options", {}), **(modifier_options or {})}
         target_size = self.modifier.preferred_size
         prepared = prepare_face_crop(image, full_mask, face, target_size, crop_margin)
         self.debug.step(
@@ -269,6 +278,7 @@ class RepairWorkflow:
             self.debug.image("face-crop", prepared.crop_image)
             self.debug.image("face-crop-mask", prepared.crop_mask)
 
+        cropped_controls = crop_control_images(settings, control_images or [], prepared.crop_box, target_size)
         request = ModifyRequest(
             image=prepared.crop_image,
             mask=prepared.crop_mask,
@@ -279,24 +289,33 @@ class RepairWorkflow:
             seed=seed,
             reference_images=reference_images or [],
             options=modifier_options or {},
+            control_images=cropped_controls,
         )
-        validate_modifier_inputs(
-            self.modifier, reference_images=request.reference_images,
-            negative_prompt=request.negative_prompt, options=request.options,
-        )
-        validator = getattr(self.modifier, "validate_request", None)
-        if callable(validator):
-            validator(request)
-        self.debug.step(
-            "modify_face",
-            modifier=self.modifier.info.name,
-            model_id=self.modifier.info.model_id,
-            lora=str(lora) if lora else None,
-            lora_scale=lora_scale,
-            seed=seed,
-            options=request.options,
-        )
-        generated = self.modifier.modify(request).convert("RGB")
+        try:
+            validate_modifier_inputs(
+                self.modifier, reference_images=request.reference_images,
+                negative_prompt=request.negative_prompt, options=request.options,
+            )
+            validator = getattr(self.modifier, "validate_request", None)
+            if callable(validator):
+                validator(request)
+            self.debug.step(
+                "modify_face",
+                modifier=self.modifier.info.name,
+                model_id=self.modifier.info.model_id,
+                lora=str(lora) if lora else None,
+                lora_scale=lora_scale,
+                seed=seed,
+                options=request.options,
+                conditioning=conditioning_metadata(settings, request.reference_images),
+            )
+            for index, control in enumerate(cropped_controls, start=1):
+                label = f"control-{index:02d}"
+                self.debug.image(f"{debug_prefix}-{label}" if debug_prefix else label, control)
+            generated = self.modifier.modify(request).convert("RGB")
+        finally:
+            for control in cropped_controls:
+                control.close()
         report = getattr(self.modifier, "last_report", None)
         if isinstance(report, dict):
             self.debug.step("generation_report", candidate=debug_prefix or None, report=report)
@@ -339,21 +358,24 @@ class RepairWorkflow:
             self.modifier, reference_images=reference_images,
             negative_prompt=negative_prompt, options=modifier_options,
         )
-        image, face, full_mask = self._prepare_subject(image, face_selector)
-        return self._repair_prepared(
-            image,
-            face,
-            full_mask,
-            lora,
-            prompt,
-            negative_prompt,
-            crop_margin=crop_margin,
-            feather=feather,
-            seed=seed,
-            lora_scale=lora_scale,
-            reference_images=reference_images,
-            modifier_options=modifier_options,
-        )
+        settings = {**getattr(self.modifier, "options", {}), **(modifier_options or {})}
+        with control_image_inputs(settings, image) as controls:
+            image, face, full_mask = self._prepare_subject(image, face_selector)
+            return self._repair_prepared(
+                image,
+                face,
+                full_mask,
+                lora,
+                prompt,
+                negative_prompt,
+                crop_margin=crop_margin,
+                feather=feather,
+                seed=seed,
+                lora_scale=lora_scale,
+                reference_images=reference_images,
+                modifier_options=modifier_options,
+                control_images=controls,
+            )
 
     def wizard(
         self,
@@ -368,92 +390,102 @@ class RepairWorkflow:
         seed: int = 0,
         reference_images: list[Image.Image] | None = None,
         progress: WizardProgress | None = None,
+        modifier_options: dict | None = None,
     ) -> WizardRun:
         """Run a bounded repair sweep and emit original-vs-result comparison sheets."""
         validate_modifier_inputs(
             self.modifier, reference_images=reference_images, negative_prompt=negative_prompt,
+            options=modifier_options,
         )
-        output_dir.mkdir(parents=True, exist_ok=True)
-        image, face, full_mask = self._prepare_subject(image, face_selector)
+        settings = {**getattr(self.modifier, "options", {}), **(modifier_options or {})}
         variants = wizard_variants(self.modifier.info.name, preset)
-        candidates: list[WizardCandidate] = []
-        images: list[Image.Image] = []
-        labels: list[str] = []
+        planned = [output_dir / f"candidate-{index:02d}-{variant.name}.png"
+                   for index, variant in enumerate(variants, start=1)]
+        planned += [output_dir / name for name in ("comparison-face.png", "comparison-full.png", "wizard-results.json")]
+        validate_output_paths(planned, source=image, reference_images=reference_images, options=settings)
+        with control_image_inputs(settings, image) as controls:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            image, face, full_mask = self._prepare_subject(image, face_selector)
+            candidates: list[WizardCandidate] = []
+            images: list[Image.Image] = []
+            labels: list[str] = []
 
-        for index, variant in enumerate(variants, start=1):
-            if progress:
-                progress(index, len(variants), variant.label())
-            result = self._repair_prepared(
-                image,
-                face,
-                full_mask,
-                lora,
-                prompt,
-                negative_prompt,
-                crop_margin=variant.crop_margin,
-                feather=variant.feather,
-                dilate=variant.dilate,
-                merge_opacity=variant.merge_opacity,
-                seed=seed + variant.seed_offset,
-                lora_scale=variant.lora_scale,
-                reference_images=reference_images,
-                modifier_options=dict(variant.options),
-                debug_prefix=f"wizard-{index:02d}",
+            for index, variant in enumerate(variants, start=1):
+                if progress:
+                    progress(index, len(variants), variant.label())
+                result = self._repair_prepared(
+                    image,
+                    face,
+                    full_mask,
+                    lora,
+                    prompt,
+                    negative_prompt,
+                    crop_margin=variant.crop_margin,
+                    feather=variant.feather,
+                    dilate=variant.dilate,
+                    merge_opacity=variant.merge_opacity,
+                    seed=seed + variant.seed_offset,
+                    lora_scale=variant.lora_scale,
+                    reference_images=reference_images,
+                    modifier_options={**(modifier_options or {}), **variant.options},
+                    debug_prefix=f"wizard-{index:02d}",
+                    control_images=controls,
+                )
+                path = output_dir / f"candidate-{index:02d}-{variant.name}.png"
+                result.save(path)
+                candidate = WizardCandidate(index, variant, result, path)
+                candidates.append(candidate)
+                images.append(result)
+                labels.append(f"#{index} {variant.label()}")
+
+            focus_margin = min(1.25, max(variant.crop_margin for variant in variants) + 0.12)
+            focus_box = square_crop_box(face.box, image.size, margin=focus_margin)
+            comparison_face = comparison_sheet(image, images, labels, focus_box=focus_box, columns=3)
+            comparison_full = comparison_sheet(image, images, labels, columns=3, tile_size=(420, 300))
+            comparison_face_path = output_dir / "comparison-face.png"
+            comparison_full_path = output_dir / "comparison-full.png"
+            comparison_face.save(comparison_face_path)
+            comparison_full.save(comparison_full_path)
+
+            manifest = {
+                "modifier": self.modifier.info.name,
+                "model_id": self.modifier.info.model_id,
+                "preset": preset,
+                "base_seed": seed,
+                "face_index": face.index,
+                "face_box": face.box.as_tuple(),
+                "conditioning": conditioning_metadata(settings, reference_images),
+                "comparison_face": str(comparison_face_path),
+                "comparison_full": str(comparison_full_path),
+                "candidates": [
+                    {
+                        "index": candidate.index,
+                        "path": str(candidate.path),
+                        "settings": asdict(candidate.variant),
+                        "effective_seed": seed + candidate.variant.seed_offset,
+                    }
+                    for candidate in candidates
+                ],
+            }
+            manifest_path = output_dir / "wizard-results.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            self.debug.step(
+                "wizard_complete",
+                preset=preset,
+                candidates=len(candidates),
+                comparison_face=str(comparison_face_path),
+                comparison_full=str(comparison_full_path),
+                manifest=str(manifest_path),
             )
-            path = output_dir / f"candidate-{index:02d}-{variant.name}.png"
-            result.save(path)
-            candidate = WizardCandidate(index, variant, result, path)
-            candidates.append(candidate)
-            images.append(result)
-            labels.append(f"#{index} {variant.label()}")
-
-        focus_margin = min(1.25, max(variant.crop_margin for variant in variants) + 0.12)
-        focus_box = square_crop_box(face.box, image.size, margin=focus_margin)
-        comparison_face = comparison_sheet(image, images, labels, focus_box=focus_box, columns=3)
-        comparison_full = comparison_sheet(image, images, labels, columns=3, tile_size=(420, 300))
-        comparison_face_path = output_dir / "comparison-face.png"
-        comparison_full_path = output_dir / "comparison-full.png"
-        comparison_face.save(comparison_face_path)
-        comparison_full.save(comparison_full_path)
-
-        manifest = {
-            "modifier": self.modifier.info.name,
-            "model_id": self.modifier.info.model_id,
-            "preset": preset,
-            "base_seed": seed,
-            "face_index": face.index,
-            "face_box": face.box.as_tuple(),
-            "comparison_face": str(comparison_face_path),
-            "comparison_full": str(comparison_full_path),
-            "candidates": [
-                {
-                    "index": candidate.index,
-                    "path": str(candidate.path),
-                    "settings": asdict(candidate.variant),
-                    "effective_seed": seed + candidate.variant.seed_offset,
-                }
-                for candidate in candidates
-            ],
-        }
-        manifest_path = output_dir / "wizard-results.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        self.debug.step(
-            "wizard_complete",
-            preset=preset,
-            candidates=len(candidates),
-            comparison_face=str(comparison_face_path),
-            comparison_full=str(comparison_full_path),
-            manifest=str(manifest_path),
-        )
-        return WizardRun(
-            output_dir,
-            candidates,
-            comparison_face_path,
-            comparison_full_path,
-            manifest_path,
-            comparison_face,
-            comparison_full,
-        )
+            return WizardRun(
+                output_dir,
+                candidates,
+                comparison_face_path,
+                comparison_full_path,
+                manifest_path,
+                comparison_face,
+                comparison_full,
+            )
 
 
 class TrainingWorkflow:
@@ -579,155 +611,182 @@ class TrainingWorkflow:
         prompt: str,
         negative_prompt: str | None = None,
         progress: WizardProgress | None = None,
+        reference_images: list[Image.Image] | None = None,
+        modifier_options: dict | None = None,
     ) -> TrainingWizardRun:
         """Train several LoRAs, validate each identically, and emit visual comparison sheets."""
         validate_training_pair(self.trainer, repair_workflow.modifier)
-        validate_modifier_inputs(repair_workflow.modifier, negative_prompt=negative_prompt)
-        output_dir.mkdir(parents=True, exist_ok=True)
+        validate_modifier_inputs(
+            repair_workflow.modifier, negative_prompt=negative_prompt,
+            reference_images=reference_images, options=modifier_options,
+        )
+        settings = {**getattr(repair_workflow.modifier, "options", {}), **(modifier_options or {})}
         sources = list(_training_sources(source_dir))
         if not sources:
             raise RuntimeError("No training reference images were supplied")
         variants = training_wizard_variants(self.trainer.info.name, preset)
-        validation_image, validation_face, validation_mask = repair_workflow._prepare_subject(
-            validation_image, validation_face_selector
+        planned = [output_dir / f"candidate-{index:02d}-{variant.name}" / "validation-repair.png"
+                   for index, variant in enumerate(variants, start=1)]
+        planned += [output_dir / name for name in (
+            "training-comparison-face.png", "training-comparison-full.png", "training-wizard-results.json",
+        )]
+        validate_output_paths(
+            planned, source=validation_image, reference_images=[*(reference_images or []), *sources],
+            options=settings,
         )
-        repair_variant = next(
-            variant
-            for variant in wizard_variants(repair_workflow.modifier.info.name, "quick")
-            if variant.name == "balanced"
-        )
-        validator = getattr(repair_workflow.modifier, "validate_request", None)
-        if callable(validator):
-            prepared = prepare_face_crop(
-                validation_image, validation_mask, validation_face,
-                repair_workflow.modifier.preferred_size, repair_variant.crop_margin,
+        with control_image_inputs(settings, validation_image) as controls:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            validation_image, validation_face, validation_mask = repair_workflow._prepare_subject(
+                validation_image, validation_face_selector
             )
-            validator(ModifyRequest(
-                image=prepared.crop_image, mask=prepared.crop_mask, prompt=prompt,
-                negative_prompt=negative_prompt, seed=seed, options=dict(repair_variant.options),
-            ))
-
-        candidates: list[TrainingWizardCandidate] = []
-        validation_results: list[Image.Image] = []
-        labels: list[str] = []
-
-        for index, variant in enumerate(variants, start=1):
-            if progress:
-                progress(index, len(variants), f"Training {variant.label()}")
-            candidate_dir = output_dir / f"candidate-{index:02d}-{variant.name}"
-            weights = self.train(
-                sources,
-                candidate_dir,
-                trigger,
-                selector=selector,
-                background=variant.background,
-                steps=variant.steps,
-                rank=variant.rank,
-                lr=variant.learning_rate,
-                low_vram=low_vram,
-                crop_margin=variant.crop_margin,
+            repair_variant = next(
+                variant
+                for variant in wizard_variants(repair_workflow.modifier.info.name, "quick")
+                if variant.name == "balanced"
             )
-
-            if progress:
-                progress(index, len(variants), f"Validating {variant.name}")
-            validation_result = repair_workflow._repair_prepared(
-                validation_image,
-                validation_face,
-                validation_mask,
-                weights,
-                prompt,
-                negative_prompt,
-                crop_margin=repair_variant.crop_margin,
-                feather=repair_variant.feather,
-                dilate=repair_variant.dilate,
-                merge_opacity=repair_variant.merge_opacity,
-                seed=seed,
-                lora_scale=repair_variant.lora_scale,
-                reference_images=None,
-                modifier_options=dict(repair_variant.options),
-                debug_prefix=f"training-wizard-{index:02d}",
-            )
-            validation_path = candidate_dir / "validation-repair.png"
-            validation_result.save(validation_path)
-            candidates.append(
-                TrainingWizardCandidate(
-                    index=index,
-                    variant=variant,
-                    output_dir=candidate_dir,
-                    weights_path=weights,
-                    validation_path=validation_path,
-                    validation_image=validation_result,
+            validator = getattr(repair_workflow.modifier, "validate_request", None)
+            if callable(validator):
+                prepared = prepare_face_crop(
+                    validation_image, validation_mask, validation_face,
+                    repair_workflow.modifier.preferred_size, repair_variant.crop_margin,
                 )
+                validation_controls = crop_control_images(
+                    settings, controls, prepared.crop_box, prepared.target_size,
+                )
+                try:
+                    validator(ModifyRequest(
+                        image=prepared.crop_image, mask=prepared.crop_mask, prompt=prompt,
+                        negative_prompt=negative_prompt, seed=seed,
+                        options={**(modifier_options or {}), **repair_variant.options},
+                        reference_images=reference_images or [], control_images=validation_controls,
+                    ))
+                finally:
+                    for control in validation_controls:
+                        control.close()
+
+            candidates: list[TrainingWizardCandidate] = []
+            validation_results: list[Image.Image] = []
+            labels: list[str] = []
+
+            for index, variant in enumerate(variants, start=1):
+                if progress:
+                    progress(index, len(variants), f"Training {variant.label()}")
+                candidate_dir = output_dir / f"candidate-{index:02d}-{variant.name}"
+                weights = self.train(
+                    sources,
+                    candidate_dir,
+                    trigger,
+                    selector=selector,
+                    background=variant.background,
+                    steps=variant.steps,
+                    rank=variant.rank,
+                    lr=variant.learning_rate,
+                    low_vram=low_vram,
+                    crop_margin=variant.crop_margin,
+                )
+
+                if progress:
+                    progress(index, len(variants), f"Validating {variant.name}")
+                validation_result = repair_workflow._repair_prepared(
+                    validation_image,
+                    validation_face,
+                    validation_mask,
+                    weights,
+                    prompt,
+                    negative_prompt,
+                    crop_margin=repair_variant.crop_margin,
+                    feather=repair_variant.feather,
+                    dilate=repair_variant.dilate,
+                    merge_opacity=repair_variant.merge_opacity,
+                    seed=seed,
+                    lora_scale=repair_variant.lora_scale,
+                    reference_images=reference_images,
+                    modifier_options={**(modifier_options or {}), **repair_variant.options},
+                    debug_prefix=f"training-wizard-{index:02d}",
+                    control_images=controls,
+                )
+                validation_path = candidate_dir / "validation-repair.png"
+                validation_result.save(validation_path)
+                candidates.append(
+                    TrainingWizardCandidate(
+                        index=index,
+                        variant=variant,
+                        output_dir=candidate_dir,
+                        weights_path=weights,
+                        validation_path=validation_path,
+                        validation_image=validation_result,
+                    )
+                )
+                validation_results.append(validation_result)
+                labels.append(f"#{index} {variant.label()}")
+
+            focus_box = square_crop_box(validation_face.box, validation_image.size, margin=0.85)
+            comparison_face = comparison_sheet(
+                validation_image,
+                validation_results,
+                labels,
+                focus_box=focus_box,
+                columns=3,
             )
-            validation_results.append(validation_result)
-            labels.append(f"#{index} {variant.label()}")
+            comparison_full = comparison_sheet(
+                validation_image,
+                validation_results,
+                labels,
+                columns=3,
+                tile_size=(420, 300),
+            )
+            comparison_face_path = output_dir / "training-comparison-face.png"
+            comparison_full_path = output_dir / "training-comparison-full.png"
+            comparison_face.save(comparison_face_path)
+            comparison_full.save(comparison_full_path)
 
-        focus_box = square_crop_box(validation_face.box, validation_image.size, margin=0.85)
-        comparison_face = comparison_sheet(
-            validation_image,
-            validation_results,
-            labels,
-            focus_box=focus_box,
-            columns=3,
-        )
-        comparison_full = comparison_sheet(
-            validation_image,
-            validation_results,
-            labels,
-            columns=3,
-            tile_size=(420, 300),
-        )
-        comparison_face_path = output_dir / "training-comparison-face.png"
-        comparison_full_path = output_dir / "training-comparison-full.png"
-        comparison_face.save(comparison_face_path)
-        comparison_full.save(comparison_full_path)
-
-        manifest = {
-            "trainer": self.trainer.info.name,
-            "trainer_model_id": self.trainer.info.model_id,
-            "lora_family": self.trainer.info.lora_family,
-            "modifier": repair_workflow.modifier.info.name,
-            "modifier_model_id": repair_workflow.modifier.info.model_id,
-            "preset": preset,
-            "trigger": trigger,
-            "training_face_selector": selector,
-            "training_source_count": len(sources),
-            "trainer_low_vram": low_vram,
-            "validation_seed": seed,
-            "validation_face_selector": validation_face_selector,
-            "validation_face_index": validation_face.index,
-            "validation_face_box": validation_face.box.as_tuple(),
-            "validation_repair_settings": asdict(repair_variant),
-            "comparison_face": str(comparison_face_path),
-            "comparison_full": str(comparison_full_path),
-            "candidates": [
-                {
-                    "index": candidate.index,
-                    "name": candidate.variant.name,
-                    "settings": asdict(candidate.variant),
-                    "output_dir": str(candidate.output_dir),
-                    "weights": str(candidate.weights_path),
-                    "validation_repair": str(candidate.validation_path),
-                }
-                for candidate in candidates
-            ],
-        }
-        manifest_path = output_dir / "training-wizard-results.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        self.debug.step(
-            "training_wizard_complete",
-            preset=preset,
-            candidates=len(candidates),
-            comparison_face=str(comparison_face_path),
-            comparison_full=str(comparison_full_path),
-            manifest=str(manifest_path),
-        )
-        return TrainingWizardRun(
-            output_dir,
-            candidates,
-            comparison_face_path,
-            comparison_full_path,
-            manifest_path,
-            comparison_face,
-            comparison_full,
-        )
+            manifest = {
+                "trainer": self.trainer.info.name,
+                "trainer_model_id": self.trainer.info.model_id,
+                "lora_family": self.trainer.info.lora_family,
+                "modifier": repair_workflow.modifier.info.name,
+                "modifier_model_id": repair_workflow.modifier.info.model_id,
+                "preset": preset,
+                "trigger": trigger,
+                "training_face_selector": selector,
+                "training_source_count": len(sources),
+                "trainer_low_vram": low_vram,
+                "validation_seed": seed,
+                "validation_face_selector": validation_face_selector,
+                "validation_face_index": validation_face.index,
+                "validation_face_box": validation_face.box.as_tuple(),
+                "validation_repair_settings": asdict(repair_variant),
+                "validation_conditioning": conditioning_metadata(settings, reference_images),
+                "comparison_face": str(comparison_face_path),
+                "comparison_full": str(comparison_full_path),
+                "candidates": [
+                    {
+                        "index": candidate.index,
+                        "name": candidate.variant.name,
+                        "settings": asdict(candidate.variant),
+                        "output_dir": str(candidate.output_dir),
+                        "weights": str(candidate.weights_path),
+                        "validation_repair": str(candidate.validation_path),
+                    }
+                    for candidate in candidates
+                ],
+            }
+            manifest_path = output_dir / "training-wizard-results.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            self.debug.step(
+                "training_wizard_complete",
+                preset=preset,
+                candidates=len(candidates),
+                comparison_face=str(comparison_face_path),
+                comparison_full=str(comparison_full_path),
+                manifest=str(manifest_path),
+            )
+            return TrainingWizardRun(
+                output_dir,
+                candidates,
+                comparison_face_path,
+                comparison_full_path,
+                manifest_path,
+                comparison_face,
+                comparison_full,
+            )

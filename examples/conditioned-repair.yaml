@@ -1,0 +1,33 @@
+# Run from your working directory (guide paths are relative to that directory):
+# likenessforge repair scene.png candidate.png --config examples/conditioned-repair.yaml --reference front.jpg
+# The source photograph is converted to Canny by RasterMoves after the face crop/working resize.
+plugins:
+  detector:
+    name: opencv-yunet
+  segmenter:
+    name: soft-face
+  modifier:
+    name: sd15-inpaint-lowvram
+    options:
+      steps: 24
+      guidance: 6.0
+      strength: 0.58
+      reference_adapter: sd15-plus-face
+      reference_scale: 0.6
+      controlnets:
+        - model: sd15-canny
+          image: source
+          scale: 0.45
+          start: 0.0
+          end: 0.8
+          preprocessor: canny
+          canny_low: 100
+          canny_high: 200
+  trainer:
+    name: sd15-lora
+low_vram: auto
+crop_margin: 0.55
+feather: 32
+prompt: >-
+  repair the selected face to match the reference person; preserve expression,
+  pose, lighting, texture and the surrounding scene

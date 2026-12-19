@@ -6,9 +6,8 @@ import logging
 import sys
 from pathlib import Path
 
-from PIL import Image
-
 from likenessforge import __version__
+from likenessforge.conditioning import load_rgb_image, validate_output_paths
 from likenessforge.config import (
     load_config,
     modifier_negative_prompt,
@@ -25,6 +24,55 @@ def _add_common(parser):
     parser.add_argument("--config", help="YAML/JSON/TOML configuration file")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose trace + save every intermediate image")
     parser.add_argument("--debug-dir", default="likenessforge-debug", help="Root for verbose intermediate artefacts")
+
+
+def _add_conditioning(parser):
+    parser.add_argument("--reference", action="append", default=[],
+                        help="Ordered extra identity image (up to eight); for train-wizard, validation only")
+    parser.add_argument("--reference-adapter", help="Matching SD IP-Adapter; defaults to Plus Face with references")
+    parser.add_argument("--reference-scale", type=float, help="SD reference strength, 0–2 (default 0.6)")
+    parser.add_argument("--controlnet", nargs=2, action="append", metavar=("MODEL", "IMAGE"),
+                        help="Add a structural guide; IMAGE may be 'source' to use the full input photograph")
+    for flag, kind, help_text in (
+        ("scale", float, "Guide strength, 0–2 (default 1)"),
+        ("start", float, "Normalized denoising start (default 0)"),
+        ("end", float, "Normalized denoising end (default 1)"),
+        ("preprocessor", str, "none for a prepared map, or canny for a photograph"),
+    ):
+        parser.add_argument(f"--control-{flag}", action="append", type=kind,
+                            help=f"{help_text}; one value for all guides or one per guide")
+    for flag in ("low", "high"):
+        parser.add_argument(f"--canny-{flag}", action="append", type=int,
+                            help=f"Canny {flag} threshold; one value for all guides or one per guide")
+
+
+def _conditioning_options(args, parser):
+    """Serialize CLI input into the same modifier settings used by config and Qt."""
+    controls = getattr(args, "controlnet", None)
+    options = {}
+    defaults = {"scale": 1.0, "start": 0.0, "end": 1.0, "preprocessor": "none",
+                "canny_low": 100, "canny_high": 200}
+    values = {}
+    for name, default in defaults.items():
+        attribute = name if name.startswith("canny_") else f"control_{name}"
+        supplied = getattr(args, attribute, None)
+        if supplied and not controls:
+            parser.error(f"--{attribute.replace('_', '-')} requires --controlnet")
+        if controls:
+            if supplied and len(supplied) not in (1, len(controls)):
+                parser.error(f"--{attribute.replace('_', '-')} needs one value or one value per ControlNet")
+            values[name] = ([default] * len(controls) if not supplied else
+                            supplied * len(controls) if len(supplied) == 1 else supplied)
+    if controls:
+        options["controlnets"] = [
+            {"model": model, "image": image, **{name: value[index] for name, value in values.items()}}
+            for index, (model, image) in enumerate(controls)
+        ]
+    for name in ("reference_adapter", "reference_scale"):
+        value = getattr(args, name, None)
+        if value is not None:
+            options[name] = value
+    return options
 
 
 def _plugin(args, cfg, store, kind):
@@ -46,7 +94,7 @@ def _repair_inputs(args, cfg, modifier, parser, options=None):
         validate_modifier_inputs(
             modifier, reference_images=getattr(args, "reference", []), negative_prompt=negative, options=options,
         )
-    except ValueError as exc:
+    except (TypeError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     return negative
 
@@ -70,6 +118,12 @@ def build_parser():
     _add_common(plugins)
     plugins.add_argument("--json", action="store_true")
 
+    for name, description in (("controlnet-models", "List structural-guide models from RasterMoves"),
+                              ("reference-adapters", "List SD reference-image adapters from RasterMoves")):
+        catalogue = sub.add_parser(name, help=description)
+        _add_common(catalogue)
+        catalogue.add_argument("--json", action="store_true")
+
     models = sub.add_parser("models", help="Inspect or download model-backed plugins")
     _add_common(models)
     models.add_argument("action", choices=["list", "download"])
@@ -91,7 +145,7 @@ def build_parser():
     repair.add_argument("--face", default="0", help="Face index from `faces`, or 'largest'")
     repair.add_argument("--lora", help="Local .safetensors LoRA, LikenessForge training output or RasterMoves training reference")
     repair.add_argument("--lora-scale", type=float, default=1.0)
-    repair.add_argument("--reference", action="append", default=[], help="Legacy external-plugin option; RasterMoves uses the source crop. Train a LoRA from extra references.")
+    _add_conditioning(repair)
     repair.add_argument("--prompt")
     repair.add_argument("--negative-prompt")
     repair.add_argument("--crop-margin", type=float)
@@ -111,7 +165,7 @@ def build_parser():
     wizard.add_argument("--modifier")
     wizard.add_argument("--face", default="largest", help="Face index from `faces`, or 'largest'")
     wizard.add_argument("--lora", help="Local .safetensors LoRA, LikenessForge training output or RasterMoves training reference")
-    wizard.add_argument("--reference", action="append", default=[], help="Legacy external-plugin option; RasterMoves uses the source crop. Train a LoRA from extra references.")
+    _add_conditioning(wizard)
     wizard.add_argument("--preset", choices=["quick", "balanced", "thorough"], default="balanced")
     wizard.add_argument("--seed", type=int, default=0)
     wizard.add_argument("--prompt")
@@ -158,6 +212,7 @@ def build_parser():
     train_wizard.add_argument("--low-vram", action="store_true", help="Use trainer low-VRAM/offload options")
     train_wizard.add_argument("--prompt")
     train_wizard.add_argument("--negative-prompt")
+    _add_conditioning(train_wizard)
 
     prep = sub.add_parser("prepare-training", help="Only prepare segmented/cropped LoRA training images")
     _add_common(prep)
@@ -176,6 +231,21 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     _logging(args.verbose)
+    if args.command in {"controlnet-models", "reference-adapters"}:
+        from likenessforge.raster_backend import require_runtime
+        try:
+            require_runtime()
+        except RuntimeError as exc:
+            parser.error(str(exc))
+        from rastermoves.conditioning import CONTROLNETS, REFERENCE_ADAPTERS
+        catalogue = CONTROLNETS if args.command == "controlnet-models" else REFERENCE_ADAPTERS
+        rows = [spec.to_dict() for spec in catalogue.values()]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for row in rows:
+                print(f"{row['id']:24} {row['family']:6} {row['name']} | {row['homepage']}")
+        return 0
     cfg = load_config(getattr(args, "config", None))
     store = ModelStore()
     debug = DebugSink(args.verbose, args.debug_dir)
@@ -223,7 +293,7 @@ def main(argv=None):
     )
 
     if args.command == "faces":
-        image = Image.open(args.image).convert("RGB")
+        image = load_rgb_image(args.image)
         workflow = RepairWorkflow(detector, None, None, debug)
         faces = workflow.inspect_faces(image)
         for face in faces:
@@ -238,9 +308,16 @@ def main(argv=None):
         segmenter = _plugin(args, cfg, store, "segmenter")
         modifier = _plugin(args, cfg, store, "modifier")
         options = {k: v for k, v in {"steps": args.steps, "guidance": args.guidance, "strength": args.strength}.items() if v is not None}
+        options.update(_conditioning_options(args, parser))
         negative_prompt = _repair_inputs(args, cfg, modifier, parser, options)
-        image = Image.open(args.image).convert("RGB")
-        refs = [Image.open(p).convert("RGB") for p in args.reference]
+        protected_options = {**getattr(modifier, "options", {}), **options}
+        try:
+            validate_output_paths(args.output, source=args.image, reference_images=args.reference,
+                                  options=protected_options)
+        except ValueError as exc:
+            parser.error(str(exc))
+        image = load_rgb_image(args.image)
+        refs = [load_rgb_image(p) for p in args.reference]
         workflow = RepairWorkflow(detector, segmenter, modifier, debug)
         result = workflow.repair(
             image=image,
@@ -256,6 +333,8 @@ def main(argv=None):
             modifier_options=options,
         )
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        validate_output_paths(args.output, source=args.image, reference_images=args.reference,
+                              options=protected_options)
         result.save(args.output)
         print(args.output)
         if debug.root:
@@ -265,9 +344,10 @@ def main(argv=None):
     if args.command == "repair-wizard":
         segmenter = _plugin(args, cfg, store, "segmenter")
         modifier = _plugin(args, cfg, store, "modifier")
-        negative_prompt = _repair_inputs(args, cfg, modifier, parser)
-        image = Image.open(args.image).convert("RGB")
-        refs = [Image.open(p).convert("RGB") for p in args.reference]
+        options = _conditioning_options(args, parser)
+        negative_prompt = _repair_inputs(args, cfg, modifier, parser, options)
+        image = load_rgb_image(args.image)
+        refs = [load_rgb_image(p) for p in args.reference]
         output_dir = Path(args.output)
         workflow = RepairWorkflow(detector, segmenter, modifier, debug)
 
@@ -284,6 +364,7 @@ def main(argv=None):
             preset=args.preset,
             seed=args.seed,
             reference_images=refs,
+            modifier_options=options,
             progress=progress,
         )
         print(run.comparison_face_path)
@@ -295,12 +376,14 @@ def main(argv=None):
         segmenter = _plugin(args, cfg, store, "segmenter")
         trainer = _plugin(args, cfg, store, "trainer")
         modifier = _plugin(args, cfg, store, "modifier")
-        negative_prompt = _repair_inputs(args, cfg, modifier, parser)
+        options = _conditioning_options(args, parser)
+        negative_prompt = _repair_inputs(args, cfg, modifier, parser, options)
         try:
             validate_training_pair(trainer, modifier)
         except ValueError as exc:
             parser.error(str(exc))
-        validation = Image.open(args.validation).convert("RGB")
+        validation = load_rgb_image(args.validation)
+        refs = [load_rgb_image(p) for p in args.reference]
         output_dir = Path(args.output)
         training_workflow = TrainingWorkflow(detector, segmenter, trainer, debug)
         repair_workflow = RepairWorkflow(detector, segmenter, modifier, debug)
@@ -321,6 +404,8 @@ def main(argv=None):
             low_vram=args.low_vram,
             prompt=args.prompt or cfg.prompt,
             negative_prompt=negative_prompt,
+            reference_images=refs,
+            modifier_options=options,
             progress=progress,
         )
         print(run.comparison_face_path)

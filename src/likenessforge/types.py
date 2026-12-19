@@ -72,6 +72,7 @@ class ModifyRequest:
     seed: int = 0
     reference_images: list[Image.Image] = field(default_factory=list)
     options: dict[str, Any] = field(default_factory=dict)
+    control_images: list[Image.Image] = field(default_factory=list)
 
 
 @dataclass

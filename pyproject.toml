@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "likenessforge"
-version = "0.5.0"
-description = "Facial-likeness repair and identity LoRA training powered by RasterMoves. https://kieransimkin.co.uk/danceflow/"
+version = "0.6.0"
+description = "Facial-likeness repair with reference images, ControlNet and identity LoRA training powered by RasterMoves. https://kieransimkin.co.uk/danceflow/"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "Kieran Simkin"}]
-keywords = ["DanceFlow", "facial-likeness", "image-repair", "inpainting", "LoRA", "desktop-gui"]
+keywords = ["DanceFlow", "facial-likeness", "image-repair", "inpainting", "LoRA", "desktop-gui", "ControlNet", "IP-Adapter"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -28,7 +28,7 @@ dependencies = [
   "tomli>=2; python_version < '3.11'",
   "requests>=2.32",
   "tqdm>=4.66",
-  "rastermoves @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
+  "rastermoves @ https://github.com/kieransimkin/RasterMoves/archive/e9bdd607e2c1d3bedfdd52635dc44eae2faea924.tar.gz",
 ]
 
 [project.optional-dependencies]
@@ -43,19 +43,19 @@ sam = [
   "accelerate>=1.0,<2",
 ]
 diffusion = [
-  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
+  "rastermoves[controlnet] @ https://github.com/kieransimkin/RasterMoves/archive/e9bdd607e2c1d3bedfdd52635dc44eae2faea924.tar.gz",
 ]
 lowvram = [
-  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
+  "rastermoves[controlnet] @ https://github.com/kieransimkin/RasterMoves/archive/e9bdd607e2c1d3bedfdd52635dc44eae2faea924.tar.gz",
 ]
 training = [
-  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
+  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/archive/e9bdd607e2c1d3bedfdd52635dc44eae2faea924.tar.gz",
 ]
 all = [
   "PySide6>=6.8,<7",
   "opencv-python-headless>=4.10",
   "torchvision>=0.21",
-  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
+  "rastermoves[controlnet] @ https://github.com/kieransimkin/RasterMoves/archive/e9bdd607e2c1d3bedfdd52635dc44eae2faea924.tar.gz",
 ]
 dev = ["pytest>=8", "ruff>=0.17,<0.18", "build>=1.2", "twine>=6", "safetensors>=0.4.5"]
 

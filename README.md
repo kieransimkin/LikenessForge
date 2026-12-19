@@ -8,11 +8,11 @@ By [Kieran Simkin](https://kieransimkin.co.uk/) · Part of [DanceFlow](https://k
 
 Use a local CLI or Qt desktop GUI to select a face, train or apply an identity LoRA, and compare repaired candidates. LikenessForge owns face detection, segmentation, crops and the final feathered composite. **RasterMoves performs all built-in image generation and LoRA training**, including repair-wizard candidates and training-wizard validation images. Both frontends use the same plugins and workflows.
 
-The 0.5.0 source update uses the released [RasterMoves 0.8.1](https://github.com/kieransimkin/RasterMoves/releases/tag/v0.8.1) Python API. It removes LikenessForge's separate Diffusers pipelines and downloaded DreamBooth scripts. See [migration from 0.4.x](#migration-from-04x) before reusing FLUX settings or identity weights. Results depend on the model, training data and settings; likeness quality requires human review.
+The 0.6.0 source update adds **multiple structural guides and independent identity-reference images** through RasterMoves 0.9.0's Python API. It pins [RasterMoves source commit `e9bdd607e2c1d3bedfdd52635dc44eae2faea924`](https://github.com/kieransimkin/RasterMoves/commit/e9bdd607e2c1d3bedfdd52635dc44eae2faea924), including the archive's SHA-256 in `uv.lock`. At integration time, 0.8.1 remained RasterMoves' latest stable release; these features require the pinned development source. Source installation needs no separate Git checkout of RasterMoves. See [migration](#migration-from-05x) for the update from 0.5.0 and [older configurations](#migration-from-04x) for 0.4.x. Results depend on the model, reference photographs and settings; likeness quality requires human review.
 
 ## Find your route
 
-[Requirements](#requirements-and-scope) · [Start the GUI](#start-the-desktop-gui-recommended) · [Built-in plugins](#built-in-plugins) · [Repair a face](#repair-a-face) · [Repair wizard](#repair-wizard) · [Train a LoRA](#train-a-lora) · [Training wizard](#training-wizard) · [Model storage](#model-storage-and-progress) · [Migration](#migration-from-04x)
+[Requirements](#requirements-and-scope) · [Start the GUI](#start-the-desktop-gui-recommended) · [Built-in plugins](#built-in-plugins) · [Repair a face](#repair-a-face) · [References and ControlNet](#reference-images-and-controlnet-guides) · [Repair wizard](#repair-wizard) · [Train a LoRA](#train-a-lora) · [Training wizard](#training-wizard) · [Model storage](#model-storage-and-progress) · [Migration](#migration-from-05x)
 
 ## Requirements and scope
 
@@ -36,7 +36,7 @@ Windows also provides `start-gui.bat`. On Linux/macOS:
 sh ./start-gui.sh
 ```
 
-The launchers bootstrap Astral `uv` when needed, install the Python version in `.python-version`, sync the `all` extra, and open the GUI. First start can download Python and Python packages. Model weights are separate: use **Download / install selected model weights**, or let the selected workflow acquire them on first use. The model panel and live status report the shared model setup path.
+The launchers bootstrap Astral `uv` when needed, install the Python version in `.python-version`, sync the `all` extra, and open the GUI. First start can download Python and Python packages. Model weights are separate: use the model setup panel or let the selected workflow acquire them on first use. Modifier setup prepares the **base model**; ControlNet and IP-Adapter components are acquired by RasterMoves when a conditioned generation first uses them. A cached base model does not mean every selected conditioning component is available offline.
 
 The GUI has four workflows:
 
@@ -45,7 +45,7 @@ The GUI has four workflows:
 3. **Repair photograph:** select the target face and tune one repair's inference and blending settings.
 4. **Repair wizard:** compare a bounded Quick/Balanced/Thorough sweep and retain every candidate and its settings.
 
-Training-reference lists accept multiple files, and source, validation and LoRA fields support file pickers and drag-and-drop. Built-in repair models use the source crop and optional identity LoRA. Additional identity-reference images at inference time are unavailable in RasterMoves 0.8.1; the GUI explains this and disables those controls. Use the training tabs to learn an identity from several references.
+Training-reference lists accept multiple files, and source, validation and LoRA fields support file pickers and drag-and-drop. Repair and repair-wizard tabs accept up to eight ordered identity references alongside an optional LoRA. Their conditioning editor adds, edits, removes and reorders ControlNet guides and configures SD reference adapters. The training wizard has separate conditioning and reference selections for its validation photograph. Model selection determines which controls apply; incompatible existing selections report an error instead of being silently discarded.
 
 ### Manual install
 
@@ -64,7 +64,7 @@ uv sync --extra all
 uv run --no-sync likenessforge-gui
 ```
 
-Or use `python -m pip install -e '.[all]'`. For CLI repair with the default detector, use `.[faces,diffusion]`; add `sam` to use SAM segmentation. RasterMoves' released inference requirements select Diffusers 0.38 and Transformers below 5. Do not restore the old LikenessForge Diffusers 0.41/Transformers 5 requirements in the same environment. Use the appropriate PyTorch/CUDA package source for the actual machine when the default wheel is unsuitable.
+Or use `python -m pip install -e '.[all]'`. For CLI repair with the default detector, use `.[faces,diffusion]`; add `sam` to use SAM segmentation. Inference extras include RasterMoves' `controlnet` extra, including OpenCV for Canny. Its pinned inference requirements select Diffusers 0.38 and Transformers below 5. Do not restore the old LikenessForge Diffusers 0.41/Transformers 5 requirements in the same environment. Use the appropriate PyTorch/CUDA package source for the actual machine when the default wheel is unsuitable.
 
 ## Built-in plugins
 
@@ -93,7 +93,9 @@ YuNet detection uses an aspect-preserving input bounded to 640 pixels on its lon
 
 Start with `sd15-inpaint-lowvram` on an 8 GB-class GPU. Its name describes a configuration, not a guarantee that every workload fits. SDXL requires more memory and CPU offload can be slow. Klein's quantised transformer still needs memory for its text encoder, activations and other components; training has different requirements from inference. Keep a practical amount of system RAM free and choose smaller crops when appropriate.
 
-`auto` selects the adapter's supported low-memory configuration; `off` disables offload. SD models support model or sequential CPU offload on CUDA. Klein uses RasterMoves group offload. The obsolete `bnb4` option raises a migration error rather than silently selecting a different quantisation method. Inference memory settings do not alter the training runtime.
+`auto` selects the adapter's supported low-memory configuration; `off` disables offload. Ordinary SD repair uses model CPU offload on CUDA; adding ControlNet or an IP-Adapter switches Auto to **sequential CPU offload**. Explicit model/sequential profiles remain selectable. CPU/MPS do not receive CUDA offload hooks. Klein uses RasterMoves group offload. The obsolete `bnb4` option raises a migration error rather than silently selecting a different quantisation method. Inference memory settings do not alter the training runtime.
+
+Each ControlNet and the IP-Adapter image encoder add memory and processing costs. On an 8 GB RTX 4060 Ti, qualify a 512-pixel SD 1.5 repair with one guide first. Multiple guides, SDXL, reference encoders and training require their own measurement; this integration has no real-GPU memory-fit benchmark.
 
 ## Inspect plugins and models
 
@@ -102,9 +104,11 @@ likenessforge plugins
 likenessforge models list
 likenessforge models download sam2-tiny
 likenessforge models download sd15-inpaint-lowvram
+likenessforge controlnet-models --json
+likenessforge reference-adapters --json
 ```
 
-Model setup, readiness reporting and actual execution share the same backend acquisition policy. Model readiness is a cache check, not proof that inference fits the GPU or produces a good likeness.
+Catalogue commands use RasterMoves' canonical model records and do not download weights or import neural frameworks. Model setup and readiness refer to the base model only; selected guidance components are acquired on use through the same project cache and progress callbacks. Readiness is a cache check, not proof that inference fits the GPU or produces a good likeness.
 
 ## Identify the face index
 
@@ -145,11 +149,59 @@ likenessforge repair input.png repaired.png \
   --steps 4 --guidance 1 --seed 42 -v
 ```
 
-Keep the generated LoRA sidecar and its original RasterMoves training run with that adapter. Klein uses the source crop as image conditioning and has no inpaint-strength or text negative-prompt option in this recipe. CLI defaults and GUI controls reflect that; explicitly supplying unsupported settings reports an error. `--reference` is retained for compatible custom modifiers, but the built-in RasterMoves adapters reject extra images before rendering. They do not ignore the images or invent a substitute reference workflow.
+Keep the generated LoRA sidecar and its original RasterMoves training run with that adapter. Klein uses the source crop and optional ordered extra references as image conditioning; it has no inpaint-strength, reference-strength or text negative-prompt option in this recipe. CLI defaults and GUI controls reflect that; explicitly supplying unsupported settings reports an error.
 
 You can also select a completed native RasterMoves adapter as `--lora "training:<dataset>/<run>"` or by its actual adapter path within the current project. The backend verifies its exact target and checksum.
 
 Compatible external SD 1.5/SDXL `.safetensors` files remain supported, including files resolved from a Hugging Face LoRA repository. They are staged into the project model cache for RasterMoves to inspect and load. An arbitrary checkpoint or a differently targeted adapter is not made compatible by renaming it. External Klein adapters from the old Diffusers trainer cannot be loaded by the pinned RasterMoves recipe; retrain through the new Klein trainer.
+
+## Reference images and ControlNet guides
+
+These inputs serve different purposes and can accompany a compatible identity LoRA:
+
+| Modifier family | Independent reference photographs | Structural guides |
+|---|---|---|
+| SD 1.5 | Matching IP-Adapter Plus Face (default) or Plus | Any combination of the 11 SD 1.5 ControlNet presets |
+| SDXL | Matching IP-Adapter Plus Face (default) or Plus | Any combination of the five SDXL ControlNet presets |
+| Klein 4B, including low-VRAM | Native ordered images; source crop is first | Unsupported; choose SD 1.5/SDXL for ControlNet |
+
+Reference photographs keep their own framing and order. They are never cropped using the target face's coordinates or combined into a contact sheet. RasterMoves bounds each reference's working size while preserving its aspect ratio. `--reference` may be repeated up to eight times. SD selects `sd15-plus-face` or `sdxl-plus-face` automatically when references are present; `--reference-adapter` can choose the matching Plus variant. `--reference-scale` accepts 0–2 and defaults to 0.6. Plus Face is image guidance, not FaceID/InsightFace embedding recognition. Klein has no separate adapter or reference-scale setting.
+
+An SD 1.5 repair with two references and source-derived Canny guidance:
+
+```bash
+likenessforge repair scene.png candidate.png \
+  --modifier sd15-inpaint-lowvram --face largest \
+  --reference front.jpg --reference profile.jpg --reference-scale 0.6 \
+  --controlnet sd15-canny source --control-preprocessor canny \
+  --control-scale 0.45 --control-end 0.8 --seed 42
+```
+
+`source` in a guide entry means the full input photograph; use `./source` to refer to an actual file with that name. A separate guide image must have the same **EXIF-oriented full-image dimensions** as the source. Each guide receives the exact selected face crop and fit used for the photograph. Prepared maps use nearest-neighbour sampling to preserve labels; photographs selected for Canny use Lanczos. RasterMoves performs Canny after its own working resize. Repair-wizard candidates re-crop the unchanged full-scene guide for every crop-margin variant.
+
+Two prepared SDXL guides with different strengths:
+
+```bash
+likenessforge repair scene.png candidate.png --modifier sdxl-inpaint \
+  --reference front.jpg --reference-adapter sdxl-plus-face \
+  --controlnet sdxl-openpose pose.png --controlnet sdxl-depth depth.png \
+  --control-scale 0.7 --control-scale 0.4 --control-end 0.85
+```
+
+The SD 1.5 catalogue includes canny, depth, openpose, lineart, lineart-anime, softedge, normal, scribble, segmentation, mlsd and tile. SDXL includes canny, depth, openpose, scribble and tile. Canonical publisher revisions and licences are available through `controlnet-models --json`.
+
+`--control-preprocessor none` is the default for a prepared map. Canny is supported by Canny presets and SDXL Scribble; set thresholds with `--canny-low` and `--canny-high` (defaults 100/200, integers satisfying `0 <= low < high <= 255`). Pose, depth, segmentation and other maps must already use their publisher's expected convention; LikenessForge does not infer or download another preprocessor. Maps must be single-frame, opaque, eight-bit images.
+
+Each repeated guide setting accepts one value for all guides or exactly one value per guide. Scale is 0–2; timing is the normalized denoising interval `0 <= start < end <= 1`, not seconds. Missing guides, mixed model families, orphan settings and invalid input geometry fail before generation. New conditioning uses Diffusers; native VRAM-budget/backend options remain unsupported in LikenessForge's identity routes.
+
+Klein receives the source crop first, followed by references in the selected order:
+
+```bash
+likenessforge repair scene.png candidate.png --modifier flux2-klein-4b-lowvram \
+  --reference front.jpg --reference profile.jpg --steps 4 --guidance 1
+```
+
+The same flags work with `repair-wizard` and with `train-wizard` validation. For the latter, guide dimensions refer to the validation photograph, and `--reference` supplies explicit validation references separately from the training `images` directory. Training photos are not automatically reused as validation guidance. Keep evaluation references separate when assessing how well an identity LoRA generalizes.
 
 ## Repair wizard
 
@@ -235,9 +287,17 @@ Review cache and training contents before cleanup. Removing `models/` requires r
 
 On Windows, `scripts/prepare_windows_runtime.py` retains the existing narrowly scoped repair for Torch wheels missing `top_level.txt`. Run it without `--apply` to inspect the proposed module-name metadata; it does not modify model code or download weights.
 
+## Migration from 0.5.x
+
+Run `uv sync --extra all` or the usual desktop launcher after applying this source update. The lock replaces the released RasterMoves 0.8.1 wheel with an immutable 0.9.0 source archive; ordinary repairs, existing RasterMoves-trained LoRAs and their sidecars keep the same contracts. No training-format migration is required.
+
+`--reference` is now enabled for every built-in modifier. SD reference photographs choose matching Plus Face automatically; Klein uses its native ordered images. New guide/reference settings are optional and ordinary unconditioned repair retains its defaults. The automatic SD memory profile uses sequential CUDA CPU offload when guidance is selected. Model setup and cache labels now explicitly refer to base assets; extra conditioning components download when used, subject to offline mode.
+
+Guide/reference filenames remain private inputs. CLI and GUI output checks prevent final repair and wizard outputs from overwriting those inputs, including existing hardlink aliases. Debug traces and wizard manifests include conditioning settings and image dimensions; retain these outputs privately.
+
 ## Migration from 0.4.x
 
-| Existing configuration or asset | 0.5.0 behaviour |
+| Existing configuration or asset | Current behaviour |
 |---|---|
 | Built-in modifier/trainer names and old import paths | Kept as compatibility entry points; implementation delegates to RasterMoves |
 | Detector, segmenter, face selection, crops and final blend | Continue through the shared LikenessForge workflows |
@@ -246,7 +306,7 @@ On Windows, `scripts/prepare_windows_runtime.py` retains the existing narrowly s
 | Old Klein Base/standard Diffusers LoRA | Not automatically converted; retrain with the matching RasterMoves Klein recipe |
 | Klein `guidance: 4`, strength, or text negative prompt | Use fixed guidance 1; omit strength and negative prompt |
 | Klein `bnb4` memory profile | Use `auto`/supported offload; the transformer is RasterMoves' Q5_K_S GGUF |
-| Extra identity references during repair | Unsupported by RasterMoves 0.8.1; use reference photos for training instead |
+| Extra identity references during repair | Supported since 0.6.0: matching SD IP-Adapter or native Klein images |
 | Trainer `--extra-arg` | No free-form Diffusers script invocation; configure supported RasterMoves settings |
 | Existing models, training data and output files | Preserved; no automatic deletion or weight conversion |
 
@@ -263,6 +323,8 @@ likenessforge repair input.png output.png \
 ```
 
 Plugin selections may be strings or mappings with `name` and `options`. Existing custom plugin entry-point groups and `some.module:ClassName` loading remain available. Implement the relevant class in `likenessforge.plugins.base`. Built-in generation is routed through RasterMoves; explicitly installed third-party plugins retain responsibility for their own runtime and data handling.
+
+The same ordered ControlNet entries can be configured in YAML/JSON/TOML under `plugins.modifier.options.controlnets`. Each entry requires `model` and `image`, with optional `scale`, `start`, `end`, `preprocessor`, `canny_low` and `canny_high`. `reference_adapter` and `reference_scale` are modifier options and require explicit reference images. See [the conditioned configuration](examples/conditioned-repair.yaml). Relative guide paths are resolved against the command's current working directory. Explicit CLI guide entries replace the configuration's guide list; omitted CLI conditioning options retain configured values.
 
 ## Debugging
 

@@ -104,14 +104,14 @@ def test_all_four_workflows_support_drop_targets_and_routing(tmp_path):
         assert window.repair.handle_dropped_files([source, reference, lora])
         assert Path(window.repair.source.text()) == source.resolve()
         assert Path(window.repair.lora.text()) == lora.resolve()
-        assert window.repair.references.count() == 0
-        assert "Train likeness LoRA" in window.repair.status.text()
+        assert window.repair.references.count() == 1
+        assert "Review" in window.repair.status.text()
 
         assert window.wizard.handle_dropped_files([source, reference, lora])
         assert Path(window.wizard.source.text()) == source.resolve()
         assert Path(window.wizard.lora.text()) == lora.resolve()
-        assert window.wizard.references.count() == 0
-        assert "Train likeness LoRA" in window.wizard.status.text()
+        assert window.wizard.references.count() == 1
+        assert "Review" in window.wizard.status.text()
     finally:
         window.close()
         app.processEvents()
@@ -137,10 +137,11 @@ def test_modifier_selection_updates_supported_controls_and_restores_sd_prompt(mo
         assert not window.repair.negative.isEnabled()
         assert window.repair.negative.text() == ""
         for tab in (window.repair, window.wizard):
-            assert not tab.references.isEnabled()
-            assert not tab.references.acceptDrops()
-            assert not tab.references_add.isEnabled()
-            assert "Train likeness LoRA" in tab.references_label.text()
+            assert tab.references.isEnabled()
+            assert tab.references.acceptDrops()
+            assert tab.references_add.isEnabled()
+            assert "ordered" in tab.references_label.text()
+            assert "Native ordered Klein" in tab.conditioning.summary.text()
         assert window.models.low_vram.findText("bnb4") == -1
         assert window.models.low_vram.findText("sequential") >= 0
 
@@ -157,7 +158,7 @@ def test_modifier_selection_updates_supported_controls_and_restores_sd_prompt(mo
         app.processEvents()
 
 
-def test_gui_stale_extra_references_are_rejected_before_worker_and_can_be_cleared(monkeypatch, tmp_path):
+def test_gui_missing_reference_is_rejected_before_worker_and_can_be_removed(monkeypatch, tmp_path):
     from likenessforge.gui import app as gui
 
     monkeypatch.setenv("LIKENESSFORGE_PROJECT_ROOT", str(tmp_path))
@@ -173,7 +174,8 @@ def test_gui_stale_extra_references_are_rejected_before_worker_and_can_be_cleare
         window._start_worker = lambda *args: pytest.fail("worker must not start")
         window.start_repair()
         assert len(messages) == 1
-        assert "train a likeness LoRA" in messages[0]
+        assert "reference does not exist" in messages[0]
+        window.repair.references.setCurrentRow(0)
         window.repair.references_remove.click()
         assert window.repair.references.count() == 0
     finally:
@@ -269,6 +271,171 @@ def test_external_modifier_keeps_reference_and_legacy_weight_controls(monkeypatc
             assert tab.references.count() == 1
             tab.set_lora_path(weights)
             assert Path(tab.lora.text()) == weights
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_reference_lists_preserve_selection_order_and_support_reordering(monkeypatch, tmp_path):
+    monkeypatch.setenv("LIKENESSFORGE_PROJECT_ROOT", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = LikenessForgeWindow()
+    first, second = tmp_path / "z-first.png", tmp_path / "a-second.png"
+    for path in (first, second):
+        Image.new("RGB", (32, 40)).save(path)
+    try:
+        for tab in (window.repair, window.wizard, window.training_wizard):
+            tab.add_reference_paths([first, second, first])
+            assert tab.reference_paths() == [first, second]
+            tab.references.setCurrentRow(1)
+            tab.references_up.click()
+            assert tab.reference_paths() == [second, first]
+            tab.references_down.click()
+            assert tab.reference_paths() == [first, second]
+            assert tab.conditioning.options(2) == {"reference_scale": 0.6}
+        assert window.training_wizard.image_paths() == []
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_control_editor_uses_family_catalogue_and_keeps_changes_transactional(monkeypatch, tmp_path):
+    from likenessforge.gui.conditioning import ConditioningDialog, ConditioningPanel
+
+    monkeypatch.setenv("LIKENESSFORGE_PROJECT_ROOT", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    panel = ConditioningPanel()
+    panel.set_model("sd15")
+    dialog = ConditioningDialog(panel)
+    try:
+        assert all(dialog.control_model.itemData(i).startswith("sd15-")
+                   for i in range(dialog.control_model.count()))
+        dialog.control_model.setCurrentIndex(dialog.control_model.findData("sd15-canny"))
+        dialog.preprocessor.setCurrentText("canny")
+        dialog.control_scale.setValue(0.45)
+        dialog.control_end.setValue(0.8)
+        dialog.save_control(False)
+        dialog.control_model.setCurrentIndex(dialog.control_model.findData("sd15-depth"))
+        dialog.preprocessor.setCurrentText("none")
+        dialog.save_control(False)
+        assert [guide["model"] for guide in dialog.controls] == ["sd15-canny", "sd15-depth"]
+        dialog.move_selected(-1)
+        assert [guide["model"] for guide in dialog.controls] == ["sd15-depth", "sd15-canny"]
+        dialog.remove_selected()
+        assert len(dialog.controls) == 1
+        assert dialog.controls[0]["preprocessor"] == "canny"
+        assert dialog.controls[0]["image"] == "source"
+        assert dialog.controls[0]["end"] == 0.8
+        dialog.reject()
+        assert panel.controls == []
+    finally:
+        dialog.close()
+        panel.close()
+        app.processEvents()
+
+
+def test_model_change_preserves_guides_and_rejects_incompatible_selection_before_worker(monkeypatch, tmp_path):
+    from likenessforge.gui import app as gui
+
+    monkeypatch.setenv("LIKENESSFORGE_PROJECT_ROOT", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = LikenessForgeWindow()
+    source = tmp_path / "scene.png"
+    Image.new("RGB", (64, 64)).save(source)
+    messages = []
+    try:
+        window.repair.set_source_path(source)
+        window.repair.conditioning.controls = [{"model": "sd15-canny", "image": "source"}]
+        gui._set_combo_plugin(window.models.modifier, "flux2-klein-4b")
+        assert window.repair.conditioning.controls == [{"model": "sd15-canny", "image": "source"}]
+        assert "need review" in window.repair.conditioning.summary.text()
+        monkeypatch.setattr(gui.QMessageBox, "warning", lambda parent, title, text, *args: messages.append(text))
+        window._start_worker = lambda *args: pytest.fail("incompatible guide must fail before worker")
+        window.start_repair()
+        assert len(messages) == 1
+        assert "ControlNet" in messages[0]
+        gui._set_combo_plugin(window.models.modifier, "sd15-inpaint-lowvram")
+        assert window.repair.conditioning.controls[0]["model"] == "sd15-canny"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("tab_name", ["repair", "wizard", "training_wizard"])
+def test_gui_forwards_conditioning_to_shared_workflows(monkeypatch, tmp_path, tab_name):
+    from types import SimpleNamespace
+
+    from likenessforge.gui import app as gui
+
+    monkeypatch.setenv("LIKENESSFORGE_PROJECT_ROOT", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = LikenessForgeWindow()
+    source, reference = tmp_path / "scene.png", tmp_path / "reference.png"
+    Image.new("RGB", (80, 64), "blue").save(source)
+    Image.new("RGB", (28, 40), "red").save(reference)
+    seen = {}
+
+    class Workflow:
+        def __init__(self, *args):
+            pass
+
+        def repair(self, **kwargs):
+            seen.update(kwargs)
+            return kwargs["image"].copy()
+
+        def wizard(self, **kwargs):
+            seen.update(kwargs)
+
+    try:
+        tab = getattr(window, tab_name)
+        if tab_name == "training_wizard":
+            tab.add_image_paths([source])
+            tab.set_validation_path(source)
+        else:
+            tab.set_source_path(source)
+        tab.add_reference_paths([reference])
+        tab.conditioning.controls = [{"model": "sd15-canny", "image": "source", "preprocessor": "canny"}]
+        tab.conditioning.reference_adapter = "sd15-plus"
+        tab.conditioning.reference_scale = 0.7
+        monkeypatch.setattr(gui, "RepairWorkflow", Workflow)
+        monkeypatch.setattr(gui, "TrainingWorkflow", Workflow)
+        worker = SimpleNamespace(model_event=SimpleNamespace(emit=lambda _: None), report=lambda _: None)
+        window._start_worker = lambda task, *args: task(worker)
+        getattr(window, {"repair": "start_repair", "wizard": "start_wizard",
+                         "training_wizard": "start_training_wizard"}[tab_name])()
+        assert seen["modifier_options"]["reference_adapter"] == "sd15-plus"
+        assert seen["modifier_options"]["reference_scale"] == 0.7
+        assert seen["modifier_options"]["controlnets"] == tab.conditioning.controls
+        assert [image.size for image in seen["reference_images"]] == [(28, 40)]
+        if tab_name == "training_wizard":
+            assert seen["source_dir"] == [source]
+            assert seen["validation_image"].size == (80, 64)
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_gui_rejects_output_alias_of_reference_before_worker(monkeypatch, tmp_path):
+    from likenessforge.gui import app as gui
+
+    monkeypatch.setenv("LIKENESSFORGE_PROJECT_ROOT", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+    window = LikenessForgeWindow()
+    source, reference, output = tmp_path / "scene.png", tmp_path / "reference.png", tmp_path / "output.png"
+    Image.new("RGB", (64, 64)).save(source)
+    Image.new("RGB", (32, 50), "red").save(reference)
+    output.hardlink_to(reference)
+    messages = []
+    try:
+        window.repair.set_source_path(source)
+        window.repair.add_reference_paths([reference])
+        window.repair.output.setText(str(output))
+        monkeypatch.setattr(gui.QMessageBox, "warning", lambda parent, title, text, *args: messages.append(text))
+        window._start_worker = lambda *args: pytest.fail("aliased output must fail before worker")
+        window.start_repair()
+        assert len(messages) == 1
+        assert "overwrite" in messages[0]
+        assert reference.read_bytes() == output.read_bytes()
     finally:
         window.close()
         app.processEvents()

@@ -1,4 +1,4 @@
-"""The LikenessForge boundary to RasterMoves' released image/training APIs.
+"""The LikenessForge boundary to RasterMoves' pinned image/training APIs.
 
 RasterMoves owns model acquisition, inference, adapter validation and training.
 This module only translates LikenessForge's progress and local-asset contracts.
@@ -18,7 +18,8 @@ from pathlib import Path
 from likenessforge.model_store import ModelProgress, ModelStore
 
 LOG = logging.getLogger("likenessforge")
-RASTERMOVES_VERSION = "0.8.1"
+RASTERMOVES_VERSION = "0.9.0"
+RASTERMOVES_SOURCE = "e9bdd607e2c1d3bedfdd52635dc44eae2faea924"
 KLEIN_MODEL = "flux2-klein-4b-q5-k-s"
 SIDECAR_SUFFIX = ".rastermoves.json"
 
@@ -180,7 +181,7 @@ def remember_training_assets(store, model, mode, adapter):
 
 
 def prepare_model(store, model, mode, options):
-    """Acquire exactly the same RasterMoves recipe that inference/training uses."""
+    """Acquire the base recipe; conditioning assets are acquired on first use."""
     validate_recipe_options(options)
     require_runtime()
     from rastermoves.diffusion import DiffusionOptions, download_pipeline
@@ -191,7 +192,7 @@ def prepare_model(store, model, mode, options):
     recipe = DiffusionOptions(model=model, mode=mode, prompt="Model setup", backend="diffusers")
     report = progress_callback(store, model, options.get("progress_callback"))
     offline = bool(options.get("offline", False))
-    store._emit("model_start", model, description="Preparing RasterMoves model")
+    store._emit("model_start", model, description="Preparing RasterMoves base model")
     try:
         snapshot, inventory = download_pipeline(
             recipe, cache_dir=store.rastermoves_cache, offline=offline,
@@ -229,7 +230,7 @@ def prepare_model(store, model, mode, options):
     except Exception as exc:
         store._emit("model_error", model, description="RasterMoves model setup failed", error=str(exc))
         raise
-    store._emit("model_ready", model, description="RasterMoves model available", path=str(snapshot))
+    store._emit("model_ready", model, description="RasterMoves base model available", path=str(snapshot))
     return Path(snapshot)
 
 

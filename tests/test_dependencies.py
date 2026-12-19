@@ -34,13 +34,28 @@ def test_sam_segmentation_installs_the_fast_processor_image_runtime():
     assert any(requirement == "transformers>=4.57.1,<5" for requirement in extras["sam"])
 
 
-def test_image_and_training_extras_share_the_released_engine():
+def test_image_and_training_extras_pin_the_same_conditioning_source():
+    from likenessforge.raster_backend import RASTERMOVES_SOURCE, RASTERMOVES_VERSION
+
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extras = project["optional-dependencies"]
+    archive = f"https://github.com/kieransimkin/RasterMoves/archive/{RASTERMOVES_SOURCE}.tar.gz"
+    assert f"rastermoves @ {archive}" in project["dependencies"]
+    assert RASTERMOVES_VERSION == "0.9.0" and len(RASTERMOVES_SOURCE) == 40
     for extra in ("diffusion", "training", "lowvram", "all"):
-        engines = [requirement for requirement in extras[extra] if requirement.startswith("rastermoves[refine]")]
-        assert len(engines) == 1 and "/v0.8.1/rastermoves-0.8.1-" in engines[0]
+        feature = "refine" if extra == "training" else "controlnet"
+        assert f"rastermoves[{feature}] @ {archive}" in extras[extra]
         assert not any(requirement.startswith(("diffusers", "bitsandbytes")) for requirement in extras[extra])
+
+
+def test_lock_records_source_archive_and_integrity():
+    from likenessforge.raster_backend import RASTERMOVES_SOURCE
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    package = next(item for item in lock["package"] if item["name"] == "rastermoves")
+    assert package["version"] == "0.9.0"
+    assert RASTERMOVES_SOURCE in package["source"]["url"]
+    assert package["sdist"]["hash"].startswith("sha256:")
 
 
 def test_toml_configuration_preserves_rastermoves_options(tmp_path):

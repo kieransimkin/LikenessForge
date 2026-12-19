@@ -48,13 +48,16 @@ def validate_modifier_inputs(modifier, *, reference_images=None, negative_prompt
     RasterMoves adapters declare their supported inputs explicitly.
     """
     if reference_images and not getattr(modifier, "supports_reference_images", True):
-        raise ValueError(
-            "RasterMoves 0.8.1 uses the source face crop and does not accept extra identity reference images. "
-            "Use these photographs to train a likeness LoRA, then select that LoRA for repair."
-        )
+        raise ValueError("The selected modifier does not support additional identity reference images.")
+    settings = {**getattr(modifier, "options", {}), **(options or {})}
+    conditioning_validator = getattr(modifier, "validate_conditioning_inputs", None)
+    if callable(conditioning_validator):
+        conditioning_validator(reference_images=reference_images, options=options)
+    elif settings.get("controlnets"):
+        raise ValueError("The selected modifier does not support ControlNet guides.")
     if negative_prompt and not getattr(modifier, "supports_negative_prompt", True):
         raise ValueError("The selected RasterMoves model does not support a negative prompt; leave it empty.")
-    if (options or {}).get("strength") is not None and not getattr(modifier, "supports_strength", True):
+    if settings.get("strength") is not None and not getattr(modifier, "supports_strength", True):
         raise ValueError("The selected RasterMoves model uses reference conditioning; inpaint strength does not apply.")
 
 

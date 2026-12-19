@@ -55,12 +55,15 @@ def capture_renderer(monkeypatch, *, failure=None, wrong_size=False):
         color, _alpha, binary, size, padded = diffusion.prepare_inputs(
             options, runtime["source"], runtime["mask"],
         )
+        diffusion.validate_conditioning_inputs(
+            options, runtime.get("control_images", ()), runtime.get("reference_images", ()),
+        )
         calls.append((options, runtime, color, binary, padded))
         runtime["progress"](37.5, "Synthetic denoising")
         if failure:
             raise failure
         result = Image.new("RGB", (1, 1) if wrong_size else size, (30, 60, 240))
-        return result, {"software": "RasterMoves", "software_version": "0.8.1", "component": {}}
+        return result, {"software": "RasterMoves", "software_version": diffusion.__version__, "component": {}}
 
     monkeypatch.setattr(diffusion, "render", render)
     return calls
@@ -229,15 +232,29 @@ def test_invalid_requests_fail_before_model_or_lora_work(
     assert calls == [] and modifier.last_report is None
 
 
-@pytest.mark.parametrize("modifier_class", [SD15InpaintModifier, SDXLInpaintModifier,
-                                            Flux2KleinModifier, Flux2KleinLowVRAMModifier])
-def test_additional_identity_references_are_rejected_before_inference(tmp_path, monkeypatch, modifier_class):
+@pytest.mark.parametrize("modifier_class, adapter", [
+    (SD15InpaintModifier, "sd15-plus-face"), (SDXLInpaintModifier, "sdxl-plus-face"),
+    (Flux2KleinModifier, None), (Flux2KleinLowVRAMModifier, None),
+])
+def test_ordered_identity_references_reach_every_supported_route(
+    tmp_path, monkeypatch, modifier_class, adapter,
+):
     calls = capture_renderer(monkeypatch)
     modifier = modifier_class(ModelStore(tmp_path), device="cuda")
-    request = request_for(reference_images=[Image.new("RGB", (32, 32))])
-    with pytest.raises(ValueError, match="train an identity LoRA"):
-        modifier.modify(request)
-    assert calls == []
+    references = [Image.new("RGB", (24, 48), "green"), Image.new("RGB", (96, 40), "purple")]
+    original = [(ref.size, ref.tobytes()) for ref in references]
+    request = request_for(reference_images=references)
+    output = modifier.modify(request)
+    options, runtime, *_ = calls[0]
+    assert modifier.supports_reference_images is True
+    assert options.reference_adapter == adapter
+    assert options.reference_scale == 0.6
+    assert list(runtime["reference_images"]) == references
+    assert options.controlnets == () and not runtime.get("control_images", ())
+    assert options.offload == ("sequential" if adapter else "group")
+    assert [(ref.size, ref.tobytes()) for ref in references] == original
+    assert output.size == request.image.size
+    assert not list(tmp_path.rglob("*.png"))
 
 
 @pytest.mark.parametrize("mask", [Image.new("L", (50, 50), 255), Image.new("L", (67, 91), 127)])
@@ -383,3 +400,260 @@ def test_external_klein_weights_have_actionable_migration_error(tmp_path):
     source = write_lora(tmp_path / "old-klein.safetensors")
     with pytest.raises(ValueError, match="Retrain with flux2-klein-lora"):
         raster_backend.lora_selection(store, source, 1.0, raster_backend.KLEIN_MODEL, "edit")
+
+
+@pytest.mark.parametrize("family", ["sd15", "sdxl"])
+def test_ordered_controls_references_and_real_lora_share_one_request(tmp_path, monkeypatch, family):
+    """All three conditioning mechanisms must survive the same adapter call."""
+    modifier_class = SD15InpaintModifier if family == "sd15" else SDXLInpaintModifier
+    modifier = modifier_class(ModelStore(tmp_path / "project"), device="cpu")
+    source_lora = write_lora(tmp_path / "identity.safetensors", family=family)
+    request = request_for(
+        lora=source_lora, lora_scale=0.8,
+        reference_images=[Image.new("RGB", (24, 48), "green"), Image.new("RGB", (96, 40), "purple")],
+        options={
+            "controlnets": [
+                {"model": f"{family}-canny", "image": "source", "scale": 0.45,
+                 "start": 0.1, "end": 0.8, "preprocessor": "canny", "canny_low": 40, "canny_high": 180},
+                {"model": f"{family}-depth", "image": "depth.png", "scale": 0.7,
+                 "start": 0.0, "end": 1.0, "preprocessor": "none"},
+            ],
+            "reference_adapter": f"{family}-plus", "reference_scale": 0.9,
+        },
+    )
+    request.control_images = [request.image.copy(), Image.new("RGB", request.image.size, (80, 80, 80))]
+    originals = [(image.size, image.tobytes()) for image in (*request.control_images, *request.reference_images)]
+    calls = capture_renderer(monkeypatch)
+    output = modifier.modify(request)
+    options, runtime, *_ = calls[0]
+    assert [selection.to_dict() for selection in options.controlnets] == [
+        {"model": f"{family}-canny", "scale": 0.45, "start": 0.1, "end": 0.8,
+         "preprocessor": "canny", "canny_low": 40, "canny_high": 180},
+        {"model": f"{family}-depth", "scale": 0.7, "start": 0.0, "end": 1.0,
+         "preprocessor": "none", "canny_low": 100, "canny_high": 200},
+    ]
+    assert list(runtime["control_images"]) == request.control_images
+    assert list(runtime["reference_images"]) == request.reference_images
+    assert options.reference_adapter == f"{family}-plus" and options.reference_scale == 0.9
+    assert len(options.loras) == 1 and options.loras[0].weight == 0.8
+    staged = modifier.store.rastermoves_cache / "lora" / options.loras[0].name
+    assert staged.read_bytes() == source_lora.read_bytes()
+    assert [(image.size, image.tobytes()) for image in (*request.control_images, *request.reference_images)] == originals
+    assert output.size == request.image.size
+
+
+@pytest.mark.parametrize("conditioning", ["control", "reference"])
+@pytest.mark.parametrize("device, profile, offload, expected", [
+    ("cpu", "auto", None, "none"),
+    ("mps", "auto", None, "none"),
+    ("cuda:0", "auto", None, "sequential"),
+    ("cuda:2", "cpu_offload", None, "model"),
+    ("cuda:1", "off", None, "none"),
+    ("cuda:0", "auto", "model", "model"),
+])
+def test_conditioned_auto_device_maps_memory_profile_without_changing_explicit_choice(
+    tmp_path, monkeypatch, conditioning, device, profile, offload, expected,
+):
+    from rastermoves.refinement import diffusers_backend
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    monkeypatch.setattr(diffusers_backend, "select_device", lambda *args: (device, "fp32"))
+    calls = capture_renderer(monkeypatch)
+    modifier = SD15InpaintModifier(ModelStore(tmp_path), low_vram=profile, offload=offload)
+    request = request_for()
+    if conditioning == "control":
+        request.options["controlnets"] = [{"model": "sd15-canny", "image": "source"}]
+        request.control_images = [request.image.copy()]
+    else:
+        request.reference_images = [Image.new("RGB", (40, 60), "purple")]
+    modifier.modify(request)
+    assert calls[0][0].device == device
+    assert calls[0][0].offload == expected
+
+
+@pytest.mark.parametrize("modifier_class, settings, reference_count, control_count", [
+    (SD15InpaintModifier, {"reference_adapter": "sdxl-plus-face"}, 1, 0),
+    (SDXLInpaintModifier, {"reference_adapter": "sd15-plus"}, 1, 0),
+    (SD15InpaintModifier, {"reference_adapter": "unlisted"}, 1, 0),
+    (SD15InpaintModifier, {"reference_adapter": "sd15-plus-face"}, 0, 0),
+    (SD15InpaintModifier, {"reference_scale": 0.6}, 0, 0),
+    (SD15InpaintModifier, {"reference_scale": float("nan")}, 1, 0),
+    (SD15InpaintModifier, {"reference_scale": True}, 1, 0),
+    (SD15InpaintModifier, {}, 9, 0),
+    (Flux2KleinModifier, {}, 9, 0),
+    (Flux2KleinModifier, {"reference_adapter": "sd15-plus-face"}, 1, 0),
+    (Flux2KleinModifier, {"reference_scale": 0.6}, 1, 0),
+    (Flux2KleinModifier, {"controlnets": [{"model": "sd15-canny", "image": "source"}]}, 0, 1),
+    (SD15InpaintModifier, {"controlnets": [{"model": "sdxl-canny", "image": "source"}]}, 0, 1),
+    (SD15InpaintModifier, {"controlnets": [{"model": "sd15-canny", "image": "source"}]}, 0, 0),
+    (SD15InpaintModifier, {}, 0, 1),
+    (SD15InpaintModifier, {"controlnets": [{"model": "sd15-depth", "image": "source",
+                                          "preprocessor": "canny"}]}, 0, 1),
+    (SD15InpaintModifier, {"controlnets": [{"model": "sd15-canny", "image": "source",
+                                          "start": 0.8, "end": 0.5}]}, 0, 1),
+])
+def test_invalid_conditioning_rejected_before_lora_staging_or_render(
+    tmp_path, monkeypatch, modifier_class, settings, reference_count, control_count,
+):
+    def forbidden_lora(*args, **kwargs):
+        raise AssertionError("Invalid conditioning reached LoRA acquisition")
+
+    monkeypatch.setattr(raster_backend, "lora_selection", forbidden_lora)
+    calls = capture_renderer(monkeypatch)
+    modifier = modifier_class(ModelStore(tmp_path), device="cuda")
+    request = request_for(
+        lora="missing.safetensors", options=settings,
+        reference_images=[Image.new("RGB", (40, 60)) for _ in range(reference_count)],
+    )
+    request.control_images = [Image.new("RGB", request.image.size) for _ in range(control_count)]
+    with pytest.raises((ValueError, UpscaleError)):
+        modifier.modify(request)
+    assert calls == [] and modifier.last_report is None
+
+
+def test_mismatched_control_dimensions_fail_before_lora_work(tmp_path, monkeypatch):
+    def forbidden_lora(*args, **kwargs):
+        raise AssertionError("Misregistered control image reached LoRA acquisition")
+
+    monkeypatch.setattr(raster_backend, "lora_selection", forbidden_lora)
+    request = request_for(options={"controlnets": [{"model": "sd15-canny", "image": "source"}]})
+    request.control_images = [Image.new("RGB", (request.image.height, request.image.width))]
+    calls = capture_renderer(monkeypatch)
+    with pytest.raises((ValueError, UpscaleError), match="[Dd]imension|size|match"):
+        SD15InpaintModifier(ModelStore(tmp_path), device="cpu").modify(request)
+    assert calls == []
+
+
+@pytest.mark.parametrize("kind", ["RGBA", "LA", "I", "I;16", "palette-transparency", "animated"])
+def test_direct_control_formats_fail_before_lora_without_closing_caller_image(tmp_path, monkeypatch, kind):
+    def forbidden_lora(*args, **kwargs):
+        raise AssertionError("Invalid control format reached LoRA acquisition")
+
+    monkeypatch.setattr(raster_backend, "lora_selection", forbidden_lora)
+    request = request_for(options={"controlnets": [{"model": "sd15-canny", "image": "source"}]})
+    mode = "P" if kind == "palette-transparency" else "RGB" if kind == "animated" else kind
+    control = Image.new(mode, request.image.size)
+    if kind == "palette-transparency":
+        control.info["transparency"] = 0
+    elif kind == "animated":
+        control.n_frames = 2
+    before = control.tobytes()
+    request.control_images = [control]
+    calls = capture_renderer(monkeypatch)
+    with pytest.raises((ValueError, UpscaleError), match="opaque 8-bit"):
+        SD15InpaintModifier(ModelStore(tmp_path), device="cpu").modify(request)
+    assert calls == [] and control.tobytes() == before
+
+
+@pytest.mark.parametrize("kind", ["high-bit-depth", "animated", "invalid-file"])
+def test_direct_invalid_references_fail_before_lora_and_preserve_input(tmp_path, monkeypatch, kind):
+    def forbidden_lora(*args, **kwargs):
+        raise AssertionError("Invalid reference image reached LoRA acquisition")
+
+    monkeypatch.setattr(raster_backend, "lora_selection", forbidden_lora)
+    if kind == "invalid-file":
+        reference = tmp_path / "broken-reference.png"
+        reference.write_bytes(b"synthetic non-image bytes")
+        before = reference.read_bytes()
+    else:
+        reference = Image.new("I" if kind == "high-bit-depth" else "RGB", (40, 60))
+        if kind == "animated":
+            reference.n_frames = 2
+        before = reference.tobytes()
+    calls = capture_renderer(monkeypatch)
+    with pytest.raises((ValueError, UpscaleError, OSError)):
+        SD15InpaintModifier(ModelStore(tmp_path / "project"), device="cpu").modify(
+            request_for(lora="missing.safetensors", reference_images=[reference]),
+        )
+    assert calls == []
+    assert (reference.read_bytes() if isinstance(reference, Path) else reference.tobytes()) == before
+
+
+def test_direct_reference_validation_does_not_close_caller_alpha_image(tmp_path, monkeypatch):
+    reference = Image.new("RGBA", (40, 60), (30, 50, 90, 128))
+    before = reference.tobytes()
+    calls = capture_renderer(monkeypatch)
+    modifier = SD15InpaintModifier(ModelStore(tmp_path), device="cpu")
+    modifier.modify(request_for(reference_images=[reference]))
+    assert len(calls) == 1 and calls[0][1]["reference_images"][0] is reference
+    assert reference.mode == "RGBA" and reference.tobytes() == before
+
+
+def test_conditioning_switch_and_disable_never_reuses_previous_images(tmp_path, monkeypatch):
+    calls = capture_renderer(monkeypatch)
+    modifier = SD15InpaintModifier(ModelStore(tmp_path), device="cpu")
+    first = request_for(
+        reference_images=[Image.new("RGB", (40, 60), "red")],
+        options={"controlnets": [{"model": "sd15-canny", "image": "source"}], "reference_scale": 0.4},
+    )
+    first.control_images = [first.image.copy()]
+    second = request_for(reference_images=[Image.new("RGB", (60, 40), "green")],
+                         options={"reference_adapter": "sd15-plus", "reference_scale": 1.1})
+    for request in (first, second, request_for()):
+        modifier.modify(request)
+    assert len(calls[0][0].controlnets) == 1
+    assert calls[1][0].controlnets == () and not calls[1][1].get("control_images", ())
+    assert (calls[0][0].reference_adapter, calls[0][0].reference_scale) == ("sd15-plus-face", 0.4)
+    assert (calls[1][0].reference_adapter, calls[1][0].reference_scale) == ("sd15-plus", 1.1)
+    assert calls[0][1]["reference_images"][0].getpixel((0, 0)) == (255, 0, 0)
+    assert calls[1][1]["reference_images"][0].getpixel((0, 0)) == (0, 128, 0)
+    assert calls[2][0].reference_adapter is None and calls[2][0].controlnets == ()
+    assert not calls[2][1].get("reference_images", ()) and not calls[2][1].get("control_images", ())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("synthetic failure"), DownloadCancelled("cancelled")])
+def test_failed_conditioned_render_keeps_caller_owned_images_usable(tmp_path, monkeypatch, failure):
+    reference = Image.new("RGB", (40, 60), "purple")
+    request = request_for(reference_images=[reference],
+                          options={"controlnets": [{"model": "sd15-canny", "image": "source"}]})
+    request.control_images = [request.image.copy()]
+    original = [image.tobytes() for image in (request.image, request.mask, *request.control_images, reference)]
+    calls = capture_renderer(monkeypatch, failure=failure)
+    modifier = SD15InpaintModifier(ModelStore(tmp_path), device="cpu")
+    with pytest.raises(type(failure), match=str(failure)):
+        modifier.modify(request)
+    assert calls[0][1]["source"].closed and calls[0][1]["mask"].closed
+    assert [image.tobytes() for image in (request.image, request.mask, *request.control_images, reference)] == original
+    assert modifier.last_report is None
+
+
+def test_public_conditioned_render_keeps_maps_registered_and_references_independent(tmp_path, monkeypatch):
+    """Real RM planning is exercised; only numerical generation is replaced."""
+    request = request_for((1200, 900), options={
+        "working_edge": 128,
+        "controlnets": [{"model": "sd15-segmentation", "image": "labels.png"}],
+    })
+    request.mask = Image.new("L", request.image.size)
+    ImageDraw.Draw(request.mask).rectangle((500, 350, 549, 399), fill=255)
+    guide = Image.new("RGB", request.image.size, (17, 33, 65))
+    guide.paste((129, 5, 201), (500, 0, 1200, 900))
+    guide.paste((9, 243, 21), (0, 360, 1200, 900))
+    request.control_images = [guide]
+    request.reference_images = [Image.new("RGB", (256, 128), "green"), Image.new("RGB", (80, 160), "purple")]
+    before = [(image.size, image.tobytes()) for image in (guide, *request.reference_images)]
+    calls = []
+
+    def synthetic_model(options, color, alpha, binary, size, padded, **runtime):
+        calls.append((options, runtime))
+        assert size == padded == (128, 128)
+        assert options.reference_adapter == "sd15-plus-face"
+        control, = runtime["control_images"]
+        expected = guide.crop((372, 222, 678, 528)).resize((128, 128), Image.Resampling.NEAREST)
+        assert control.tobytes() == expected.tobytes()
+        first, second = runtime["reference_images"]
+        assert first.size == (128, 64) and second.size == (64, 128)
+        assert first.getpixel((0, 0)) == (0, 128, 0) and second.getpixel((0, 0)) == (128, 0, 128)
+        return Image.new("RGB", size, (10, 80, 240)), {"component": {}, "pipeline": "synthetic-conditioned"}
+
+    monkeypatch.setattr(diffusion, "_render_prepared", synthetic_model)
+    monkeypatch.setattr(diffusion, "publish_bitmap", lambda *args, **kwargs: None)
+    modifier = SD15InpaintModifier(ModelStore(tmp_path), device="cpu")
+    output = modifier.modify(request)
+    assert len(calls) == 1 and output.size == request.image.size
+    assert ImageChops.difference(output, request.image).getbbox() == (500, 350, 550, 400)
+    assert output.getpixel((525, 375)) == (10, 80, 240)
+    assert modifier.last_report["working_region"] == [372, 222, 678, 528]
+    conditioning = modifier.last_report["conditioning"]
+    assert conditioning["controls"][0]["model"] == "sd15-segmentation"
+    assert [entry["input_size"] for entry in conditioning["references"]] == [[256, 128], [80, 160]]
+    assert [(image.size, image.tobytes()) for image in (guide, *request.reference_images)] == before

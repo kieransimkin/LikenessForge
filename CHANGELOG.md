@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0 — unreleased
+
+### Structural guidance and independent identity references
+
+- Pin RasterMoves 0.9.0 source commit `e9bdd607e2c1d3bedfdd52635dc44eae2faea924` and its archive checksum. The verified stable release at integration time is still 0.8.1; the dependency explicitly selects the newer source.
+- Enable ordered reference photographs on all built-in modifiers: matching IP-Adapter Plus Face/Plus for SD 1.5 and SDXL, and native source-first references for Klein. Enforce the upstream eight-reference limit and model-specific scale/adapter rules.
+- Add multiple ControlNet guides from RasterMoves's canonical 16-preset catalogue, with individual strength, denoising interval, prepared-map/Canny selection and thresholds.
+- Align each full-scene guide with LikenessForge's exact face crop and fit. Preserve discrete prepared-map values, EXIF orientation, independent reference framing, and input ownership. Re-crop guides for each repair-wizard candidate.
+- Expose the same inputs through CLI, YAML/JSON/TOML, Qt conditioning editors, repair sweeps and training-wizard validation. Keep training references separate from explicitly selected validation guidance. Add framework-free catalogue commands.
+- Use sequential CUDA offload automatically for conditioned SD requests while retaining ordinary repair defaults and explicit profiles. Label base-model cache/setup status accurately; guidance components are acquired on use.
+- Record conditioning in wizard/debug metadata and protect guide/reference inputs from output-path and hardlink collisions. Preserve the existing RasterMoves training and LoRA sidecar contracts.
+
+Verification uses synthetic images, mocked numerical generation, the real RasterMoves input planner and offscreen Qt. GPU inference/training, physical Windows GUI behavior and likeness quality remain separate acceptance checks.
+
 ## 0.5.0 — unreleased
 
 ### RasterMoves generation and training
