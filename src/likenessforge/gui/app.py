@@ -37,7 +37,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from likenessforge.config import ForgeConfig
+from likenessforge.config import (
+    ForgeConfig,
+    modifier_negative_prompt,
+    validate_modifier_inputs,
+    validate_training_pair,
+)
 from likenessforge.debug import DebugSink
 from likenessforge.gui.workers import TaskThread
 from likenessforge.image_ops import annotate_faces
@@ -49,6 +54,11 @@ LOG = logging.getLogger("likenessforge")
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All files (*)"
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
 LORA_EXTENSIONS = frozenset({".safetensors", ".ckpt", ".pt", ".pth"})
+RASTERMOVES_LORA_EXTENSIONS = frozenset({".safetensors"})
+REFERENCE_LIMITATION = (
+    "RasterMoves uses the source face crop. Extra identity images are not supported for repair; "
+    "add them to Train likeness LoRA, then select the trained LoRA here."
+)
 
 
 def _plugin_name(combo: QComboBox) -> str:
@@ -257,7 +267,7 @@ class ModelSetupWidget(QGroupBox):
         self.modifier = QComboBox()
         self.trainer = QComboBox()
         self.low_vram = QComboBox()
-        self.low_vram.addItems(["auto", "off", "cpu_offload", "bnb4"])
+        self.low_vram.addItems(["auto", "off", "cpu_offload", "sequential"])
         _populate_plugin_combo(self.detector, "detector")
         _populate_plugin_combo(self.segmenter, "segmenter")
         _populate_plugin_combo(self.modifier, "modifier")
@@ -273,7 +283,7 @@ class ModelSetupWidget(QGroupBox):
         form = QFormLayout()
         form.addRow("Face detector", self.detector)
         form.addRow("Segmentation model", self.segmenter)
-        form.addRow("Image modifier / inpainting", self.modifier)
+        form.addRow("RasterMoves image modifier", self.modifier)
         form.addRow("LoRA trainer", self.trainer)
         form.addRow("Inference VRAM profile", self.low_vram)
 
@@ -353,9 +363,11 @@ class ModelSetupWidget(QGroupBox):
                 model = "—"
             else:
                 plugin = create(kind, name, self.store)
-                status = "Ready" if plugin.is_model_cached() else "Not downloaded"
+                status = "Available" if plugin.is_model_cached() else "Not downloaded"
                 model = info.model_id
-            self.table.addTopLevelItem(QTreeWidgetItem([kind.title(), name, model, status]))
+            row = QTreeWidgetItem([kind.title(), name, model, status])
+            row.setToolTip(3, "Cached availability; the selected engine verifies model integrity when used.")
+            self.table.addTopLevelItem(row)
         self.table.resizeColumnToContents(0)
         self.table.resizeColumnToContents(1)
         self.table.resizeColumnToContents(3)
@@ -368,7 +380,7 @@ class ModelSetupWidget(QGroupBox):
             self.progress.setRange(0, 0)
             self.progress_label.setText(f"Checking/downloading {event.repo_id}…")
             self.append_log(f"[{event.repo_id}] {event.description}")
-        elif event.stage in {"file_progress", "file_complete"}:
+        elif event.stage in {"file_progress", "file_complete", "rastermoves_progress"}:
             if event.total:
                 self.progress.setRange(0, 100)
                 self.progress.setValue(int((event.fraction or 0.0) * 100))
@@ -696,13 +708,15 @@ class RepairTab(QWidget):
         self.references = DropFileListWidget(IMAGE_EXTENSIONS)
         self.references.paths_dropped.connect(self.add_reference_paths)
         self.references.setMaximumHeight(90)
-        refs_add = QPushButton("Add identity reference…")
-        refs_remove = QPushButton("Remove")
-        refs_add.clicked.connect(self._add_references)
-        refs_remove.clicked.connect(lambda: _remove_selected_items(self.references))
+        self.references_add = QPushButton("Add identity reference…")
+        self.references_remove = QPushButton("Remove")
+        self.references_add.clicked.connect(self._add_references)
+        self.references_remove.clicked.connect(lambda: (
+            _remove_selected_items(self.references) if self.references.isEnabled() else self.references.clear()
+        ))
         refs_row = QHBoxLayout()
-        refs_row.addWidget(refs_add)
-        refs_row.addWidget(refs_remove)
+        refs_row.addWidget(self.references_add)
+        refs_row.addWidget(self.references_remove)
         refs_row.addStretch(1)
 
         self.analyze = QPushButton("Detect faces")
@@ -740,7 +754,7 @@ class RepairTab(QWidget):
         self.guidance.setSingleStep(0.1)
         self.guidance.setValue(6.0)
         self.strength = QDoubleSpinBox()
-        self.strength.setRange(0.0, 1.0)
+        self.strength.setRange(0.01, 1.0)
         self.strength.setSingleStep(0.01)
         self.strength.setValue(0.58)
         self.verbose = QCheckBox("Verbose debug: save every intermediate mask/crop/generated image")
@@ -780,7 +794,9 @@ class RepairTab(QWidget):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
-        layout.addWidget(QLabel("Optional identity reference images — drag files here or use Add…"))
+        self.references_label = QLabel("Optional identity reference images — drag files here or use Add…")
+        self.references_label.setWordWrap(True)
+        layout.addWidget(self.references_label)
         layout.addWidget(self.references)
         layout.addLayout(refs_row)
         layout.addLayout(face_row)
@@ -813,17 +829,18 @@ class RepairTab(QWidget):
             self.output.setText(path)
 
     def _choose_lora(self) -> None:
+        pattern = " ".join(f"*{suffix}" for suffix in sorted(self.lora.extensions or LORA_EXTENSIONS))
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Identity LoRA",
             "",
-            "LoRA weights (*.safetensors *.ckpt *.pt *.pth);;All files (*)",
+            f"LoRA weights ({pattern});;All files (*)",
         )
         if path:
             self.set_lora_path(path)
 
     def set_lora_path(self, path: str | Path) -> None:
-        files = _local_files([path], LORA_EXTENSIONS)
+        files = _local_files([path], self.lora.extensions)
         if files:
             self.lora.setText(str(files[0]))
 
@@ -832,6 +849,9 @@ class RepairTab(QWidget):
         self.add_reference_paths(files)
 
     def add_reference_paths(self, paths) -> None:
+        if not self.references.isEnabled():
+            self.status.setText(REFERENCE_LIMITATION)
+            return
         existing = {Path(self.references.item(i).text()).resolve() for i in range(self.references.count())}
         for path in _local_files(paths, IMAGE_EXTENSIONS):
             if path not in existing:
@@ -840,7 +860,7 @@ class RepairTab(QWidget):
 
     def handle_dropped_files(self, paths) -> bool:
         handled = False
-        loras = _local_files(paths, LORA_EXTENSIONS)
+        loras = _local_files(paths, self.lora.extensions)
         if loras:
             self.set_lora_path(loras[0])
             handled = True
@@ -853,7 +873,8 @@ class RepairTab(QWidget):
                 self.add_reference_paths(images)
             handled = True
         if handled:
-            self.status.setText("Files added by drag-and-drop. Review the selected source/LoRA/references.")
+            self.status.setText(REFERENCE_LIMITATION if images and not self.references.isEnabled() else
+                                "Files added by drag-and-drop. Review the selected source/LoRA/references.")
         return handled
 
     def reference_paths(self) -> list[Path]:
@@ -898,13 +919,15 @@ class RepairWizardTab(QWidget):
         self.references = DropFileListWidget(IMAGE_EXTENSIONS)
         self.references.paths_dropped.connect(self.add_reference_paths)
         self.references.setMaximumHeight(90)
-        refs_add = QPushButton("Add identity reference…")
-        refs_remove = QPushButton("Remove")
-        refs_add.clicked.connect(self._add_references)
-        refs_remove.clicked.connect(lambda: _remove_selected_items(self.references))
+        self.references_add = QPushButton("Add identity reference…")
+        self.references_remove = QPushButton("Remove")
+        self.references_add.clicked.connect(self._add_references)
+        self.references_remove.clicked.connect(lambda: (
+            _remove_selected_items(self.references) if self.references.isEnabled() else self.references.clear()
+        ))
         refs_row = QHBoxLayout()
-        refs_row.addWidget(refs_add)
-        refs_row.addWidget(refs_remove)
+        refs_row.addWidget(self.references_add)
+        refs_row.addWidget(self.references_remove)
         refs_row.addStretch(1)
 
         self.analyze = QPushButton("Detect faces")
@@ -959,7 +982,9 @@ class RepairWizardTab(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(explainer)
         layout.addLayout(form)
-        layout.addWidget(QLabel("Optional identity reference images — drag files here or use Add…"))
+        self.references_label = QLabel("Optional identity reference images — drag files here or use Add…")
+        self.references_label.setWordWrap(True)
+        layout.addWidget(self.references_label)
         layout.addWidget(self.references)
         layout.addLayout(refs_row)
         layout.addLayout(face_row)
@@ -992,17 +1017,18 @@ class RepairWizardTab(QWidget):
             self.output.setText(path)
 
     def _choose_lora(self) -> None:
+        pattern = " ".join(f"*{suffix}" for suffix in sorted(self.lora.extensions or LORA_EXTENSIONS))
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Identity LoRA",
             "",
-            "LoRA weights (*.safetensors *.ckpt *.pt *.pth);;All files (*)",
+            f"LoRA weights ({pattern});;All files (*)",
         )
         if path:
             self.set_lora_path(path)
 
     def set_lora_path(self, path: str | Path) -> None:
-        files = _local_files([path], LORA_EXTENSIONS)
+        files = _local_files([path], self.lora.extensions)
         if files:
             self.lora.setText(str(files[0]))
 
@@ -1011,6 +1037,9 @@ class RepairWizardTab(QWidget):
         self.add_reference_paths(files)
 
     def add_reference_paths(self, paths) -> None:
+        if not self.references.isEnabled():
+            self.status.setText(REFERENCE_LIMITATION)
+            return
         existing = {Path(self.references.item(i).text()).resolve() for i in range(self.references.count())}
         for path in _local_files(paths, IMAGE_EXTENSIONS):
             if path not in existing:
@@ -1019,7 +1048,7 @@ class RepairWizardTab(QWidget):
 
     def handle_dropped_files(self, paths) -> bool:
         handled = False
-        loras = _local_files(paths, LORA_EXTENSIONS)
+        loras = _local_files(paths, self.lora.extensions)
         if loras:
             self.set_lora_path(loras[0])
             handled = True
@@ -1032,7 +1061,8 @@ class RepairWizardTab(QWidget):
                 self.add_reference_paths(images)
             handled = True
         if handled:
-            self.status.setText("Files added by drag-and-drop. Review the selected source/LoRA/references.")
+            self.status.setText(REFERENCE_LIMITATION if images and not self.references.isEnabled() else
+                                "Files added by drag-and-drop. Review the selected source/LoRA/references.")
         return handled
 
     def reference_paths(self) -> list[Path]:
@@ -1072,6 +1102,59 @@ class LikenessForgeWindow(QMainWindow):
         self.repair.repair_requested.connect(self.start_repair)
         self.wizard.analyze_requested.connect(self.analyze_wizard_faces)
         self.wizard.start_requested.connect(self.start_wizard)
+        self.models.modifier.currentIndexChanged.connect(self._refresh_modifier_controls)
+        self._refresh_modifier_controls()
+
+    def _refresh_modifier_controls(self) -> None:
+        modifier = plugin_classes("modifier")[self.models.selected("modifier")]
+        profiles = getattr(modifier, "supported_low_vram_profiles", ("auto", "off", "cpu_offload", "sequential"))
+        profile_combo = self.models.low_vram
+        for index in range(profile_combo.count()):
+            profile_combo.model().item(index).setEnabled(profile_combo.itemText(index) in profiles)
+        if profile_combo.currentText() not in profiles:
+            profile_combo.setCurrentText("auto")
+        references_supported = getattr(modifier, "supports_reference_images", True)
+        for tab in (self.repair, self.wizard):
+            tab.lora.extensions = (
+                RASTERMOVES_LORA_EXTENSIONS if getattr(modifier, "raster_model", None) else LORA_EXTENSIONS
+            )
+            tab.references.setEnabled(references_supported)
+            tab.references.setAcceptDrops(references_supported)
+            tab.references_add.setEnabled(references_supported)
+            tab.references_remove.setText("Remove" if references_supported else "Clear extra references")
+            tab.references_label.setText(
+                "Optional identity reference images — drag files here or use Add…"
+                if references_supported else REFERENCE_LIMITATION
+            )
+        self.repair.steps.setValue(getattr(modifier, "default_steps", 24))
+        fixed_guidance = getattr(modifier, "fixed_guidance", None)
+        self.repair.guidance.setEnabled(fixed_guidance is None)
+        self.repair.guidance.setValue(
+            fixed_guidance if fixed_guidance is not None else getattr(modifier, "default_guidance", 6.0)
+        )
+        self.repair.strength.setEnabled(getattr(modifier, "supports_strength", True))
+        negative_supported = getattr(modifier, "supports_negative_prompt", True)
+        if negative_supported and not self.repair.negative.isEnabled():
+            self.repair.negative.setText(getattr(self, "_saved_negative_prompt", ForgeConfig().negative_prompt))
+        elif not negative_supported and self.repair.negative.isEnabled():
+            self._saved_negative_prompt = self.repair.negative.text()
+            self.repair.negative.clear()
+        self.repair.negative.setEnabled(negative_supported)
+        self.repair.negative.setToolTip("" if negative_supported else "This model has no negative-prompt input.")
+        self.repair.strength.setToolTip(
+            "" if self.repair.strength.isEnabled() else "This model edits using source-image conditioning."
+        )
+
+    def _validate_repair_inputs(self, modifier_name, references, negative_prompt=None, options=None) -> bool:
+        try:
+            validate_modifier_inputs(
+                plugin_classes("modifier")[modifier_name], reference_images=references,
+                negative_prompt=negative_prompt, options=options,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Unsupported repair input", str(exc))
+            return False
+        return True
 
     def dragEnterEvent(self, event):
         if _mime_local_files(event.mimeData(), IMAGE_EXTENSIONS | LORA_EXTENSIONS):
@@ -1121,13 +1204,15 @@ class LikenessForgeWindow(QMainWindow):
             self.models.append_log("Selected plugins do not require Hugging Face model downloads.")
             return
         self.models.download.setEnabled(False)
+        inference_profile = self.models.low_vram.currentText()
 
         def task(worker: TaskThread):
             store = ModelStore(progress_callback=worker.model_event.emit)
             ready = []
             for kind, name, repo_id in models:
                 worker.report(f"Preparing {kind} {name}: {repo_id}")
-                create(kind, name, store).prepare_model()
+                options = {"low_vram": inference_profile, "progress_callback": worker.report} if kind == "modifier" else {}
+                create(kind, name, store, **options).prepare_model()
                 ready.append(repo_id)
             return ready
 
@@ -1310,15 +1395,10 @@ class LikenessForgeWindow(QMainWindow):
         segmenter_name = self.models.selected("segmenter")
         trainer_name = self.models.selected("trainer")
         modifier_name = self.models.selected("modifier")
-        trainer_info = plugin_classes("trainer")[trainer_name].info
-        modifier_info = plugin_classes("modifier")[modifier_name].info
-        if trainer_info.lora_family != modifier_info.lora_family:
-            QMessageBox.warning(
-                self,
-                "LoRA family mismatch",
-                f"Training wizard validation requires matching families. {trainer_name} produces "
-                f"{trainer_info.lora_family}, but {modifier_name} expects {modifier_info.lora_family}.",
-            )
+        try:
+            validate_training_pair(plugin_classes("trainer")[trainer_name], plugin_classes("modifier")[modifier_name])
+        except ValueError as exc:
+            QMessageBox.warning(self, "LoRA family mismatch", str(exc))
             return
 
         low_vram_mode = self.models.low_vram.currentText()
@@ -1330,6 +1410,7 @@ class LikenessForgeWindow(QMainWindow):
         preset = str(self.training_wizard.preset.currentData(Qt.UserRole) or "balanced")
         seed = self.training_wizard.seed.value()
         cfg = ForgeConfig()
+        negative_prompt = modifier_negative_prompt(plugin_classes("modifier")[modifier_name], cfg)
 
         self.training_wizard.start.setEnabled(False)
         self.training_wizard.progress.setRange(0, 0)
@@ -1341,7 +1422,9 @@ class LikenessForgeWindow(QMainWindow):
             detector = create("detector", detector_name, store)
             segmenter = create("segmenter", segmenter_name, store)
             trainer = create("trainer", trainer_name, store, progress_callback=worker.report)
-            modifier = create("modifier", modifier_name, store, low_vram=low_vram_mode)
+            modifier = create(
+                "modifier", modifier_name, store, low_vram=low_vram_mode, progress_callback=worker.report,
+            )
             validation_image = Image.open(validation).convert("RGB")
             debug = DebugSink(False, event_callback=self._debug_callback(worker))
             training_workflow = TrainingWorkflow(detector, segmenter, trainer, debug)
@@ -1362,7 +1445,7 @@ class LikenessForgeWindow(QMainWindow):
                 seed=seed,
                 low_vram=training_low_vram,
                 prompt=cfg.prompt,
-                negative_prompt=cfg.negative_prompt,
+                negative_prompt=negative_prompt,
                 progress=progress,
             )
 
@@ -1479,8 +1562,12 @@ class LikenessForgeWindow(QMainWindow):
         lora_scale = self.repair.lora_scale.value()
         steps = self.repair.steps.value()
         guidance = self.repair.guidance.value()
-        strength = self.repair.strength.value()
+        modifier_options = {"steps": steps, "guidance": guidance}
+        if getattr(plugin_classes("modifier")[modifier_name], "supports_strength", True):
+            modifier_options["strength"] = self.repair.strength.value()
         verbose = self.repair.verbose.isChecked()
+        if not self._validate_repair_inputs(modifier_name, references, negative_prompt, modifier_options):
+            return
 
         self.repair.repair.setEnabled(False)
         self.repair.progress.setRange(0, 0)
@@ -1491,7 +1578,7 @@ class LikenessForgeWindow(QMainWindow):
             store = ModelStore(progress_callback=worker.model_event.emit)
             detector = create("detector", detector_name, store)
             segmenter = create("segmenter", segmenter_name, store)
-            modifier = create("modifier", modifier_name, store, low_vram=low_vram)
+            modifier = create("modifier", modifier_name, store, low_vram=low_vram, progress_callback=worker.report)
             image = Image.open(source).convert("RGB")
             refs = [Image.open(path).convert("RGB") for path in references]
             debug_root = output.parent / f"{output.stem}-debug"
@@ -1512,11 +1599,7 @@ class LikenessForgeWindow(QMainWindow):
                 seed=seed,
                 lora_scale=lora_scale,
                 reference_images=refs,
-                modifier_options={
-                    "steps": steps,
-                    "guidance": guidance,
-                    "strength": strength,
-                },
+                modifier_options=modifier_options,
             )
             output.parent.mkdir(parents=True, exist_ok=True)
             result.save(output)
@@ -1628,6 +1711,9 @@ class LikenessForgeWindow(QMainWindow):
         preset = str(self.wizard.preset.currentData(Qt.UserRole) or "balanced")
         seed = self.wizard.seed.value()
         cfg = ForgeConfig()
+        negative_prompt = modifier_negative_prompt(plugin_classes("modifier")[modifier_name], cfg)
+        if not self._validate_repair_inputs(modifier_name, references, negative_prompt):
+            return
 
         self.wizard.start.setEnabled(False)
         self.wizard.progress.setRange(0, 0)
@@ -1638,7 +1724,7 @@ class LikenessForgeWindow(QMainWindow):
             store = ModelStore(progress_callback=worker.model_event.emit)
             detector = create("detector", detector_name, store)
             segmenter = create("segmenter", segmenter_name, store)
-            modifier = create("modifier", modifier_name, store, low_vram=low_vram)
+            modifier = create("modifier", modifier_name, store, low_vram=low_vram, progress_callback=worker.report)
             image = Image.open(source).convert("RGB")
             refs = [Image.open(path).convert("RGB") for path in references]
             debug = DebugSink(False, event_callback=self._debug_callback(worker))
@@ -1653,7 +1739,7 @@ class LikenessForgeWindow(QMainWindow):
                 face_selector=face_selector,
                 lora=lora,
                 prompt=cfg.prompt,
-                negative_prompt=cfg.negative_prompt,
+                negative_prompt=negative_prompt,
                 preset=preset,
                 seed=seed,
                 reference_images=refs,

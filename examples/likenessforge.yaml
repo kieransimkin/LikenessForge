@@ -1,17 +1,19 @@
+# Matching SD 1.5 repair/training routes, both executed by RasterMoves 0.8.1.
 plugins:
   detector:
     name: opencv-yunet
     options:
       min_face_size: 32
   segmenter:
-    name: sam2-tiny
+    name: soft-face
   modifier:
-    name: flux2-klein-4b-lowvram
+    name: sd15-inpaint-lowvram
     options:
-      steps: 4
-      guidance: 4.0
+      steps: 24
+      guidance: 6.0
+      strength: 0.58
   trainer:
-    name: sdxl-lora
+    name: sd15-lora
 
 low_vram: auto
 crop_margin: 0.55
@@ -20,3 +22,7 @@ prompt: >-
   repair only the face so it matches the trained identity; preserve expression,
   pose, age, lighting, skin texture, hair, camera perspective and surrounding image
 negative_prompt: "different person, distorted face, asymmetry, extra eyes, waxy skin"
+
+# For Klein select flux2-klein-4b-lowvram + flux2-klein-lora,
+# use steps: 4, guidance: 1.0, remove strength and set negative_prompt: "".
+# Extra reference images and the old bnb4 profile are unsupported by this backend.

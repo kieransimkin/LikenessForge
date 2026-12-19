@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "likenessforge"
-version = "0.4.7"
-description = "Local facial-likeness repair and identity LoRA training. https://kieransimkin.co.uk/danceflow/"
+version = "0.5.0"
+description = "Facial-likeness repair and identity LoRA training powered by RasterMoves. https://kieransimkin.co.uk/danceflow/"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -25,63 +25,39 @@ dependencies = [
   "Pillow>=10.4",
   "huggingface-hub>=0.30",
   "PyYAML>=6.0",
+  "tomli>=2; python_version < '3.11'",
   "requests>=2.32",
   "tqdm>=4.66",
+  "rastermoves @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
 ]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.8,<7"]
 faces = [
   "opencv-python-headless>=4.10",
-  "torch>=2.5",
-  "torchvision>=0.20",
 ]
 sam = [
-  "torch>=2.5",
-  "transformers>=5.0",
-  "accelerate>=1.6",
+  "torch>=2.6",
+  "torchvision>=0.21",
+  "transformers>=4.57.1,<5",
+  "accelerate>=1.0,<2",
 ]
 diffusion = [
-  "torch>=2.5",
-  "torchvision>=0.20",
-  "diffusers>=0.41.0",
-  "transformers>=5.0",
-  "accelerate>=1.6",
-  "peft>=0.14",
-  "safetensors>=0.5",
+  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
 ]
 lowvram = [
-  "bitsandbytes>=0.45; platform_system != 'Darwin'",
-  "torchao>=0.10; platform_system != 'Darwin'",
+  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
 ]
 training = [
-  "torch>=2.5",
-  "torchvision>=0.20",
-  "diffusers>=0.41.0",
-  "transformers>=5.0",
-  "accelerate>=1.6",
-  "peft>=0.14",
-  "datasets>=3.0",
-  "safetensors>=0.5",
-  "ftfy>=6.2",
-  "tensorboard>=2.18",
+  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
 ]
 all = [
   "PySide6>=6.8,<7",
   "opencv-python-headless>=4.10",
-  "torch>=2.5",
-  "torchvision>=0.20",
-  "diffusers>=0.41.0",
-  "transformers>=5.0",
-  "accelerate>=1.6",
-  "peft>=0.14",
-  "datasets>=3.0",
-  "safetensors>=0.5",
-  "ftfy>=6.2",
-  "tensorboard>=2.18",
-  "bitsandbytes>=0.45; platform_system != 'Darwin'",
+  "torchvision>=0.21",
+  "rastermoves[refine] @ https://github.com/kieransimkin/RasterMoves/releases/download/v0.8.1/rastermoves-0.8.1-py3-none-any.whl",
 ]
-dev = ["pytest>=8", "ruff>=0.17,<0.18", "build>=1.2", "twine>=6"]
+dev = ["pytest>=8", "ruff>=0.17,<0.18", "build>=1.2", "twine>=6", "safetensors>=0.4.5"]
 
 [project.urls]
 Homepage = "https://kieransimkin.co.uk/danceflow/likenessforge/"

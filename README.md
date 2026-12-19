@@ -4,209 +4,96 @@
 
 **Repair facial likeness while keeping the composition you chose.**
 
-By [Kieran Simkin](https://kieransimkin.co.uk/) Â· Part of [DanceFlow](https://kieransimkin.co.uk/danceflow/) Â· [Kieran's music](https://kieransimkin.co.uk/my-songs/)
+By [Kieran Simkin](https://kieransimkin.co.uk/) · Part of [DanceFlow](https://kieransimkin.co.uk/danceflow/) · [Kieran's music](https://kieransimkin.co.uk/my-songs/)
 
-Use a local CLI or desktop GUI to select a face, apply an identity LoRA, and compare reviewable repairs without replacing the whole image. Training and repair wizards retain comparison sheets and settings so you can choose a candidate deliberately. Results depend on references, model and settings; likeness quality requires human review.
+Use a local CLI or Qt desktop GUI to select a face, train or apply an identity LoRA, and compare repaired candidates. LikenessForge owns face detection, segmentation, crops and the final feathered composite. **RasterMoves performs all built-in image generation and LoRA training**, including repair-wizard candidates and training-wizard validation images. Both frontends use the same plugins and workflows.
 
-LikenessForge is a local-first, modular CLI **and desktop GUI** for taking an existing image whose composition is already right and repairing the facial likeness of a selected person using an identity LoRA. Face detection, face segmentation, image modification and LoRA training are independent plugin families, so the pipeline can evolve as smaller image models improve.
-
-The [family logo](docs/branding/README.md) also identifies the desktop window.
-
-## Before every new workflow
-
-Check the latest stable official release and the actual installed/imported version before starting; do not infer currency from a directory name or a development checkout. Read the current release notes, tagged capability documentation and relevant Potential problems. Use the [DanceFlow release preflight](https://github.com/kieransimkin/DanceFlow/blob/main/docs/workflows/release-preflight.md) and [complete capability references](https://github.com/kieransimkin/DanceFlow/blob/main/docs/capabilities/index.md).
-
-People and agents should consider the full ecosystem, use all capabilities that materially serve the task, compose supported files/APIs, and improve a demonstrated reusable gap in its canonical tool. Record why no worthwhile change is justified when that is the result. Keep independent tool identities, compatibility, source clocks, privacy, model/download costs and publication/deployment permissions intact. Store weights and model-specific caches in the owning project's ignored `models/`.
+The 0.5.0 source update uses the released [RasterMoves 0.8.1](https://github.com/kieransimkin/RasterMoves/releases/tag/v0.8.1) Python API. It removes LikenessForge's separate Diffusers pipelines and downloaded DreamBooth scripts. See [migration from 0.4.x](#migration-from-04x) before reusing FLUX settings or identity weights. Results depend on the model, training data and settings; likeness quality requires human review.
 
 ## Find your route
 
-[Requirements and scope](#requirements-and-scope) · [What it does](#what-it-does) · [Built-in plugins](#built-in-plugins) · [Start the desktop GUI (recommended)](#start-the-desktop-gui-recommended) · [Inspect plugins and models](#inspect-plugins-and-models) · [Identify the face index](#identify-the-face-index) · [Repair a face](#repair-a-face) · [Repair wizard](#repair-wizard) · [Train a LoRA](#train-a-lora)
+[Requirements](#requirements-and-scope) · [Start the GUI](#start-the-desktop-gui-recommended) · [Built-in plugins](#built-in-plugins) · [Repair a face](#repair-a-face) · [Repair wizard](#repair-wizard) · [Train a LoRA](#train-a-lora) · [Training wizard](#training-wizard) · [Model storage](#model-storage-and-progress) · [Migration](#migration-from-04x)
 
 ## Requirements and scope
 
-Python 3.10 or later is required for manual installation; the desktop launchers bootstrap the pinned Python automatically. Qt is optional for CLI use. Model-backed operations need the selected extras, model downloads and suitable memory, GPU/runtime or CPU-offload support. The code is MIT-licensed; downloaded models retain separate terms. Install from a [tested GitHub release](https://github.com/kieransimkin/LikenessForge/releases) or a reviewed source checkout.
+Python 3.10 or later is required for a manual installation. The desktop launchers install the pinned Python through `uv` automatically. Qt is optional for CLI use. Image generation requires the `diffusion` extra; training requires the `training` extra and a suitable NVIDIA CUDA runtime. The `all` extra includes the complete GUI and model runtime. SD repair supports RasterMoves' CPU/CUDA paths; the supplied Klein GGUF recipe requires CUDA in the Diffusers backend. GUI availability on an operating system does not establish support for every model there.
 
-LikenessForge prepares still-image candidates. RasterMoves handles general upscaling, PixelCue handles media tagging, and DanceMoves handles web motion. Files may be passed between these tools through explicit reviewed handoffs; no automatic integration or identity-verification service is implied. See the [DanceFlow workflow](docs/DANCEFLOW.md).
+LikenessForge's source is MIT-licensed. RasterMoves is GPL-3.0-only, and downloaded model weights retain their own terms. Install from a [tested GitHub release](https://github.com/kieransimkin/LikenessForge/releases) or a reviewed source checkout; a version in this README does not establish publication of a LikenessForge release.
 
-## What it does
-
-The core repair workflow is:
-
-1. locate every face and assign a stable index;
-2. select the face to repair (`--face 0`, `--face 1`, or `--face largest`);
-3. segment only that face;
-4. crop a square context region around it at the modifier model's preferred resolution;
-5. run the selected image modifier with the selected LoRA;
-6. resize the generated crop back into place;
-7. composite **only the segmented face region**, with dilation + Gaussian feathering, so no square crop edge is visible.
-
-`-v/--verbose` prints the exact pipeline steps and writes the original image, numbered face preview, masks, crops, model output and final composite plus `trace.json` into a timestamped debug directory.
-
-## Built-in plugins
-
-| Type | Plugin | Model | Typical use |
-|---|---|---|---|
-| detector | `opencv-haar` | bundled OpenCV cascade | zero-download CPU fallback |
-| detector | `opencv-yunet` | `opencv/face_detection_yunet` | **recommended lightweight detector**, five landmarks, CPU-friendly |
-| detector | `mtcnn` | compatibility alias for `opencv-yunet` | deprecated name retained for old configs |
-| segmenter | `soft-face` | none | fast elliptical mask fallback |
-| segmenter | `sam2-tiny` | `facebook/sam2.1-hiera-tiny` | learned promptable segmentation |
-| modifier | `sd15-inpaint-lowvram` | `stable-diffusion-v1-5/stable-diffusion-inpainting` | **lower-memory starting point**, 512px |
-| modifier | `sdxl-inpaint` | `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` | better fidelity/detail; CPU offload supported |
-| modifier | `flux2-klein-4b` | `black-forest-labs/FLUX.2-klein-4B` | unified generation/editing + LoRAs |
-| modifier | `flux2-klein-4b-lowvram` | same | 4-bit quantization when supported + CPU offload |
-| trainer | `sd15-lora` | SD 1.5 base | lightest identity LoRA training path |
-| trainer | `sdxl-lora` | SDXL base | higher-quality identity LoRA |
-| trainer | `flux2-klein-lora` | FLUX.2 Klein Base 4B | official Klein DreamBooth-LoRA training |
-
-Model files are downloaded on first use into the repository-local `models/` directory. Hugging Face snapshots live under `models/huggingface/` and downloaded trainer/helper files under `models/tools/`. `ModelStore` emits structured model/file progress events; the GUI renders those as live status and byte progress while keeping the same automatic caching behaviour used by the CLI. The `models/` directory is git-ignored so multi-gigabyte weights and partial downloads cannot be committed accidentally. The inference model license still applies independently of LikenessForge's MIT code license.
-
-
-### Model storage and cleanup
-
-![Illustration of selected pipeline components, private project-local models storage and local training](docs/model-storage.svg)
-
-Storage illustration for the Stable Diffusion training/inpainting route. This is
-an explanatory diagram, not a screenshot or evidence of a completed training.
-
-Stable Diffusion training and inpainting select one weight representation per
-pipeline component: safetensors where available, otherwise the upstream binary
-weights. CUDA inpainting selects the FP16 variant by default; CPU and training
-use standard weights. Configuration, tokenizers and licence files are retained. Full standalone
-checkpoints, duplicate precision variants and unrelated export formats are not
-downloaded. The CLI model-download command, GUI setup button and runtime use the
-same plugin acquisition policy. The GUI starts with matching SD 1.5 trainer and
-modifier defaults. Its Ready status verifies the selected files and sizes recorded
-under `models/selections/`, rather than requiring every unused upstream export.
-Missing or truncated selected files clear that status; it does not establish model
-loading, output quality or that the upstream repository is unchanged. With automatic
-device selection, either cached precision variant is reported; acquisition checks
-the actual device and fetches its variant if needed. Status refreshes do not import Torch.
-Trainers use the exact resolved local snapshot and retain at most one
-resume checkpoint by default. Training logs stay local (`--report_to tensorboard`);
-deliberate trainer overrides remain available through `--extra-arg`.
-
-Set `LIKENESSFORGE_PROJECT_ROOT` to the owning project before starting an installed
-wheel. Keep `HF_HOME`, `HF_HUB_CACHE`, `HF_XET_CACHE`, `TORCH_HOME` and any compiler
-caches beneath that project's `models/` directory too. Keep private prepared
-training data, LoRAs, validation images and traces beneath that same ignored root.
-Existing external caches are not moved or deleted automatically.
-
-The pinned official trainer receives its already-resolved local model path;
-framework cache locations are set through the subprocess environment. This also
-supports trainer versions that do not expose a `--cache_dir` argument.
-
-On Windows with Python 3.12 and a Torch wheel missing `top_level.txt`, Transformers
-can spend substantial time inferring package names by checking every installed
-Torch file. In the intended virtual environment, run
-`python scripts/prepare_windows_runtime.py` to inspect the proposed module-name
-metadata, then add it with `--apply`. The helper derives names from the installed
-wheel's RECORD, preserves every existing package file and refuses writes outside
-that environment. It makes no model download or code patch.
-
-LikenessForge deliberately keeps model assets with the project rather than in a hidden OS cache:
-
-```text
-LikenessForge/
-  models/
-    huggingface/   # model snapshots, blobs and incomplete Hugging Face downloads
-    tools/         # downloaded trainer/helper scripts
-```
-
-To remove every project-local model download, including interrupted/partial downloads, run this from the repository root in PowerShell:
-
-```powershell
-Remove-Item -LiteralPath .\models -Recurse -Force -ErrorAction SilentlyContinue
-```
-
-Older LikenessForge versions used the Windows platform cache. To remove both the old cache and the new project-local cache:
-
-```powershell
-@(".\models", (Join-Path $env:LOCALAPPDATA "Kieran Simkin\LikenessForge\Cache")) |
-  Where-Object { Test-Path -LiteralPath $_ } |
-  ForEach-Object { Remove-Item -LiteralPath $_ -Recurse -Force }
-```
-
-### 8 GB GPUs
-
-Start with `sd15-inpaint-lowvram`; the low-VRAM label is a configuration, not a guarantee that every workload fits an 8 GB card. `sdxl-inpaint` is also usable with model CPU offload and VAE tiling, although it is slower. `flux2-klein-4b-lowvram` requests bitsandbytes 4-bit quantisation of the transformer/text encoder and CPU offload; exact support depends on GPU/CUDA/bitsandbytes versions. BFL also publishes FP8/NVFP4 Klein weights, but those are hardware/runtime-specific and are intentionally not silently substituted by the generic plugin.
-
-FLUX.2 Klein LoRA **training** is a different constraint from inference: the official BFL/Hugging Face guidance puts normal 4B LoRA training around 24 GB VRAM. LikenessForge exposes the official trainer and an offload path, but the SD 1.5/SDXL trainers are the practical local choices on smaller cards.
+The application prepares still-image candidates. It does not identify people or certify an accurate likeness. RasterMoves is an implemented Python dependency for inference and training. Further handoffs to PixelCue, ThumbMoves, DanceMoves or other DanceFlow tools remain explicit file workflows; see [DanceFlow handoffs](docs/DANCEFLOW.md).
 
 ## Start the desktop GUI (recommended)
 
-The repository includes self-bootstrapping launchers. **Python does not need to be installed first.** The launchers install Astral `uv` when necessary, `uv` installs the Python version pinned in `.python-version`, creates/updates the project virtual environment, installs the complete GUI/model dependency set, and then starts `likenessforge-gui`.
-
-Windows, double-click or run:
+Python does not need to be installed first. From the source checkout, run:
 
 ```powershell
 .\start-gui.ps1
 ```
 
-or:
-
-```bat
-start-gui.bat
-```
-
-Linux/macOS:
+Windows also provides `start-gui.bat`. On Linux/macOS:
 
 ```bash
-./start-gui.sh
+sh ./start-gui.sh
 ```
 
-The first start can download Python and Python packages. Model **weights** are deliberately separate: the GUI shows whether each selected segmentation/modifier/trainer model is already cached, and its **Download / install selected model weights** button shows live Hugging Face transfer progress. A model is also downloaded automatically if a workflow needs it and it is not present yet.
+The launchers bootstrap Astral `uv` when needed, install the Python version in `.python-version`, sync the `all` extra, and open the GUI. First start can download Python and Python packages. Model weights are separate: use **Download / install selected model weights**, or let the selected workflow acquire them on first use. The model panel and live status report the shared model setup path.
 
-The GUI has four primary workflows:
+The GUI has four workflows:
 
-1. **Train likeness LoRA** — select multiple authorised reference photographs, choose the face detector, segmentation model and LoRA trainer, then prepare face-focused training crops and stream the trainer output live. The finished LoRA is automatically placed into the repair workflows.
-2. **Training wizard** — train several LoRAs with different step counts, ranks, learning rates, face crops and background treatments, then run every trained LoRA through the same holdout photograph and repair settings to produce a direct original-vs-training comparison.
-3. **Repair photograph** — expert/single-run mode: choose an original image, detect and select the target face, tune the inference and blend settings directly, run the repair, and preview the composited result.
-4. **Repair wizard** — simplified mode: choose the original photograph, identity LoRA, optional identity references and a Quick/Balanced/Thorough sweep. LikenessForge automatically tries several crop sizes, LoRA strengths, seeds, model settings, mask feather/dilation values and generated-vs-original merge opacities, then saves every candidate and produces labelled original-vs-results comparison sheets.
+1. **Train likeness LoRA:** prepare face-focused crops from several authorised photographs and train an identity adapter through RasterMoves.
+2. **Training wizard:** compare several trainings on the same holdout photograph with fixed repair settings.
+3. **Repair photograph:** select the target face and tune one repair's inference and blending settings.
+4. **Repair wizard:** compare a bounded Quick/Balanced/Thorough sweep and retain every candidate and its settings.
 
-Every GUI file input supports both normal file-picker buttons and drag-and-drop from Explorer/Finder/the desktop. Training-reference and identity-reference lists accept multiple images at once; original/validation photograph and LoRA fields are dedicated single-file drop targets. You can also drop files onto the active workflow tab/window: repair workflows automatically route a LoRA file to the LoRA field and use the first image as the source when it is empty, while the training workflows route image batches to their reference lists (a single image on an empty Training Wizard is treated as its validation photograph). Unsupported file types are ignored.
-
-The OpenCV YuNet detector downloads its tiny ONNX weights from the official OpenCV Hugging Face repository on first use. The legacy `mtcnn` plugin name remains as a deprecated compatibility alias; LikenessForge no longer depends on `facenet-pytorch`, avoiding its obsolete Torch/Torchvision pins.
-
-YuNet detection uses an aspect-preserving input bounded to 640 pixels on its
-longest side, improving detection of large faces in camera-resolution photographs.
-Face boxes and landmarks are mapped back to the untouched original resolution;
-training crops and repaired outputs retain their normal source coordinates.
-Set the detector option `max_input_size: 0` to use native-resolution detection,
-or choose another positive bound for a particular image set.
-
-The model panel warns when the selected LoRA trainer and image modifier belong to incompatible architecture families (for example SDXL vs FLUX.2 Klein). Training writes `likenessforge-training.json` alongside its output so a LoRA produced by LikenessForge can be checked again when it is selected for repair.
+Training-reference lists accept multiple files, and source, validation and LoRA fields support file pickers and drag-and-drop. Built-in repair models use the source crop and optional identity LoRA. Additional identity-reference images at inference time are unavailable in RasterMoves 0.8.1; the GUI explains this and disables those controls. Use the training tabs to learn an identity from several references.
 
 ### Manual install
 
-Core CLI:
+Install the core CLI or the GUI without the inference runtime:
 
 ```bash
 python -m pip install -e .
-```
-
-Desktop GUI only:
-
-```bash
 python -m pip install -e '.[gui]'
-likenessforge-gui
 ```
 
-A complete local setup:
-
-```bash
-python -m pip install -e '.[all]'
-```
-
-Or use `uv` directly:
+For the complete setup:
 
 ```bash
 uv python install
 uv sync --extra all
-uv run likenessforge-gui
+uv run --no-sync likenessforge-gui
 ```
 
-Use the appropriate PyTorch/CUDA configuration for your machine when a non-default wheel/index is required.
+Or use `python -m pip install -e '.[all]'`. For CLI repair with the default detector, use `.[faces,diffusion]`; add `sam` to use SAM segmentation. RasterMoves' released inference requirements select Diffusers 0.38 and Transformers below 5. Do not restore the old LikenessForge Diffusers 0.41/Transformers 5 requirements in the same environment. Use the appropriate PyTorch/CUDA package source for the actual machine when the default wheel is unsuitable.
+
+## Built-in plugins
+
+Existing plugin names remain valid in CLI commands and configuration files.
+
+| Type | Plugin | Execution/model route | Use |
+|---|---|---|---|
+| detector | `opencv-yunet` | OpenCV YuNet ONNX | Default detector; five landmarks, CPU execution |
+| detector | `opencv-haar` | Bundled OpenCV cascade | No model download |
+| detector | `mtcnn` | Compatibility alias for YuNet | Existing configurations |
+| segmenter | `soft-face` | Geometric elliptical mask | Default; no model download |
+| segmenter | `sam2-tiny` | SAM 2.1 Tiny | Learned segmentation |
+| modifier | `sd15-inpaint-lowvram` | RasterMoves `sd15` / `repaint` | 512px starting point with CUDA CPU offload |
+| modifier | `sdxl-inpaint` | RasterMoves `sdxl` / `repaint` | 1024px inpainting with CPU offload |
+| modifier | `flux2-klein-4b` | RasterMoves `flux2-klein-4b-q5-k-s` / `edit` | Distilled Klein 4B GGUF, guidance 1 |
+| modifier | `flux2-klein-4b-lowvram` | Same Klein recipe with group offload | Smaller 768px crop and explicit offload |
+| trainer | `sd15-lora` | RasterMoves `sd15` / `repaint` | Identity training for the matching inpainting model |
+| trainer | `sdxl-lora` | RasterMoves `sdxl` / `repaint` | Identity training for the matching SDXL inpainting model |
+| trainer | `flux2-klein-lora` | RasterMoves distilled Klein 4B GGUF | Identity adapter for the same Klein inference recipe |
+
+The SD routes use the dedicated `stable-diffusion-v1-5/stable-diffusion-inpainting` and `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` models. RasterMoves owns their pinned revisions, selected files, checksums and loading. Klein uses RasterMoves' pinned Q5_K_S transformer and matching auxiliary components; it no longer requests bitsandbytes four-bit pipeline quantisation.
+
+YuNet detection uses an aspect-preserving input bounded to 640 pixels on its longest side, then maps face boxes and landmarks back to the original resolution. Set detector option `max_input_size: 0` for native-resolution detection. Training crops and repaired outputs retain source coordinates.
+
+### Memory profiles
+
+Start with `sd15-inpaint-lowvram` on an 8 GB-class GPU. Its name describes a configuration, not a guarantee that every workload fits. SDXL requires more memory and CPU offload can be slow. Klein's quantised transformer still needs memory for its text encoder, activations and other components; training has different requirements from inference. Keep a practical amount of system RAM free and choose smaller crops when appropriate.
+
+`auto` selects the adapter's supported low-memory configuration; `off` disables offload. SD models support model or sequential CPU offload on CUDA. Klein uses RasterMoves group offload. The obsolete `bnb4` option raises a migration error rather than silently selecting a different quantisation method. Inference memory settings do not alter the training runtime.
 
 ## Inspect plugins and models
 
@@ -217,258 +104,197 @@ likenessforge models download sam2-tiny
 likenessforge models download sd15-inpaint-lowvram
 ```
 
+Model setup, readiness reporting and actual execution share the same backend acquisition policy. Model readiness is a cache check, not proof that inference fits the GPU or produces a good likeness.
+
 ## Identify the face index
 
 ```bash
 likenessforge faces photo.jpg --detector opencv-yunet --preview faces.png
 ```
 
-Example output:
-
-```text
-0: box=(218, 96, 488, 383) score=0.9987
-1: box=(702, 122, 914, 362) score=0.9941
-```
+Use the numbered preview to select `--face 0`, another index, or `--face largest`. The repair workflow detects the face, segments it, prepares a square context crop, passes that crop and its mask to the selected RasterMoves modifier, then resizes and composites through the face mask with dilation and Gaussian feathering. It does not paste a rectangular crop into the photograph.
 
 ## Repair a face
 
-Small/8 GB-friendly path:
+A lower-memory SD 1.5 starting point:
 
 ```bash
 likenessforge repair input.png repaired.png \
-  --detector opencv-yunet \
-  --segmenter sam2-tiny \
-  --modifier sd15-inpaint-lowvram \
-  --face 0 \
-  --lora ./loras/kieran.safetensors \
-  --lora-scale 0.9 \
-  --seed 42 \
-  -v
+  --detector opencv-yunet --segmenter soft-face \
+  --modifier sd15-inpaint-lowvram --face 0 \
+  --lora ./loras/person.safetensors --lora-scale 0.9 \
+  --seed 42 -v
 ```
 
 SDXL:
 
 ```bash
 likenessforge repair input.png repaired.png \
-  --detector opencv-yunet --segmenter sam2-tiny --modifier sdxl-inpaint \
-  --face 0 --lora ./loras/person.safetensors --strength 0.52
+  --detector opencv-yunet --segmenter sam2-tiny \
+  --modifier sdxl-inpaint --face 0 \
+  --lora ./loras/person.safetensors --strength 0.52
 ```
 
-FLUX.2 Klein low-VRAM path:
+Klein, using an adapter produced by the new training route:
 
 ```bash
 likenessforge repair input.png repaired.png \
-  --detector opencv-yunet --segmenter sam2-tiny \
-  --modifier flux2-klein-4b-lowvram \
-  --face 0 --lora ./loras/person-klein.safetensors \
-  --reference clear-reference.jpg \
-  --steps 4 --guidance 4.0 -v
+  --detector opencv-yunet --segmenter soft-face \
+  --modifier flux2-klein-4b-lowvram --face 0 \
+  --lora ./outputs/person-klein/lora/adapter.safetensors \
+  --steps 4 --guidance 1 --seed 42 -v
 ```
 
-The `--reference` option is repeatable for modifier backends that support multiple references.
+Keep the generated LoRA sidecar and its original RasterMoves training run with that adapter. Klein uses the source crop as image conditioning and has no inpaint-strength or text negative-prompt option in this recipe. CLI defaults and GUI controls reflect that; explicitly supplying unsupported settings reports an error. `--reference` is retained for compatible custom modifiers, but the built-in RasterMoves adapters reject extra images before rendering. They do not ignore the images or invent a substitute reference workflow.
+
+You can also select a completed native RasterMoves adapter as `--lora "training:<dataset>/<run>"` or by its actual adapter path within the current project. The backend verifies its exact target and checksum.
+
+Compatible external SD 1.5/SDXL `.safetensors` files remain supported, including files resolved from a Hugging Face LoRA repository. They are staged into the project model cache for RasterMoves to inspect and load. An arbitrary checkpoint or a differently targeted adapter is not made compatible by renaming it. External Klein adapters from the old Diffusers trainer cannot be loaded by the pinned RasterMoves recipe; retrain through the new Klein trainer.
 
 ## Repair wizard
 
-For cases where you do not know which crop/inference/merge settings will preserve the photograph while improving identity, use the wizard instead of hand-tuning a single run:
-
 ```bash
-likenessforge repair-wizard input.png ./wizard-results \
-  --detector opencv-yunet \
-  --segmenter sam2-tiny \
-  --modifier sd15-inpaint-lowvram \
-  --face largest \
-  --lora ./loras/person.safetensors \
-  --preset balanced
+likenessforge repair-wizard input.png ./outputs/wizard-results \
+  --detector opencv-yunet --segmenter soft-face \
+  --modifier sd15-inpaint-lowvram --face largest \
+  --lora ./loras/person.safetensors --preset balanced
 ```
 
-The sweep is deliberately bounded rather than a brute-force Cartesian product:
+| Preset | Candidates | Coverage |
+|---|---:|---|
+| Quick | 4 | Representative crop, identity and blend choices |
+| Balanced | 6 | Adds softer and more original-preserving blends |
+| Thorough | 10 | Adds wider crop/merge choices and alternate seeds |
 
-- **Quick:** 4 representative variants.
-- **Balanced:** 6 variants covering tight/wide crops, natural/strong identity, and original-preserving merges.
-- **Thorough:** 10 variants including wider crop/merge extremes and alternate seeds.
+SD variants change crop margin, strength, guidance, step count, LoRA scale, seed, mask feather/dilation and merge opacity. Klein variants keep guidance fixed at 1 and omit strength; they vary the supported settings. Lower merge opacity retains more of the original face texture and expression.
 
-For SD 1.5/SDXL inpainting, variants change crop margin, inpaint strength, guidance, step count, LoRA scale, seed, mask feather/dilation and merge opacity. FLUX.2 Klein sweeps the equivalent supported settings without inpaint strength. Lower merge opacity deliberately blends more of the original face texture/expression back into the generated result.
-
-The output directory contains:
-
-```text
-wizard-results/
-  candidate-01-tight-natural.png
-  candidate-02-balanced.png
-  ...
-  comparison-face.png   # same face-context crop for original + every result
-  comparison-full.png   # full-photo original + every result
-  wizard-results.json   # exact settings/seed used for every candidate
-```
-
-The desktop **Repair wizard** tab previews `comparison-face.png` when the sweep finishes, making it easy to compare likeness against the original before choosing a candidate.
+The output directory contains every candidate PNG, `comparison-face.png`, `comparison-full.png` and `wizard-results.json`. Compare both the enlarged face and the full photograph before selecting a result. The manifest records the settings and effective seed for each candidate; the GUI previews the face comparison when the sweep finishes.
 
 ## Train a LoRA
 
-LikenessForge first uses the **selected detector + selected segmenter** to reduce each source photo to a face-focused square at the chosen trainer's preferred resolution. The region outside the face is blurred by default so identity features dominate training.
+The selected detector and segmenter turn each source photograph into a face-focused square at the trainer's preferred resolution. Background blur is the default. Inspect the crops before spending GPU time:
 
 ```bash
-likenessforge train-lora ./authorised-photos ./training/kieran \
-  --detector opencv-yunet \
-  --segmenter sam2-tiny \
-  --trainer sdxl-lora \
-  --trigger lf_kieran \
-  --steps 900 --rank 16 \
-  --low-vram -v
+likenessforge prepare-training ./authorised-photos ./outputs/prepared \
+  --detector opencv-yunet --segmenter soft-face --trainer sd15-lora \
+  --trigger lf_person -v
 ```
 
-To inspect the prepared data before spending GPU time:
+Then train:
 
 ```bash
-likenessforge prepare-training ./authorised-photos ./prepared \
-  --detector opencv-yunet --segmenter sam2-tiny --trainer sdxl-lora \
-  --trigger lf_kieran -v
+likenessforge train-lora ./authorised-photos ./outputs/person \
+  --detector opencv-yunet --segmenter soft-face \
+  --trainer sd15-lora --trigger lf_person \
+  --steps 800 --rank 16 --low-vram -v
 ```
 
-The trainer adapters download the matching **official Hugging Face Diffusers v0.41.0 DreamBooth-LoRA script** into LikenessForge's tool cache and launch it with `accelerate`. The supported trainer is therefore replaceable independently from the rest of the pipeline.
+LikenessForge imports the prepared crops into a private RasterMoves dataset, assigns captions from the instance prompt, and calls RasterMoves' training API. SD identity training targets the dedicated repaint model so validation and later repair use the same base. Klein training targets the distilled 4B GGUF recipe, replacing the old Klein Base DreamBooth route. No trainer script is downloaded or launched by LikenessForge.
+
+A successful run retains the prepared dataset, `likenessforge-training.json`, and `lora/adapter.safetensors` with an adjacent `adapter.safetensors.rastermoves.json`. The sidecar binds the exported weights to the authentic RasterMoves adapter reference and cache location. The complete RasterMoves dataset/run also remains under the owning project's `training/` directory. Keep those records together: copying the Klein weight file alone does not provide the verified run needed for inference. These exported sidecars are bound to the originating project cache. Use the native RasterMoves reference in a correctly restored project instead of editing a sidecar to force compatibility. Repeated training must use a fresh output directory; existing exported adapters are preserved.
+
+Training settings such as steps, rank, learning rate and gradient accumulation are passed to RasterMoves. The old free-form Diffusers `--extra-arg` interface is not used by built-in trainers; unsupported arguments report an actionable error. Training requires CUDA, and low-memory mode remains workload dependent.
+
+For Klein:
+
+```bash
+likenessforge train-lora ./authorised-photos ./outputs/person-klein \
+  --detector opencv-yunet --segmenter soft-face \
+  --trainer flux2-klein-lora --trigger lf_person \
+  --steps 1000 --low-vram
+```
 
 ## Training wizard
 
-Training quality can change substantially with LoRA rank, training length, learning rate and how tightly the source photographs are cropped. The training wizard explores a small, deliberate set of those choices and validates every trained LoRA against the **same holdout photograph with the same repair settings**, so differences in the comparison sheet come from training rather than from a changing inference recipe.
-
-Keep the validation photograph out of the training-reference set when possible. A different pose, expression or lighting setup makes the comparison much more useful for spotting a LoRA that generalises rather than merely memorises the training frames.
+Keep the validation photograph outside the training-reference set. The wizard trains several candidates and repairs the same holdout photograph with the same validation recipe for each one:
 
 ```bash
-likenessforge train-wizard ./authorised-photos validation.jpg ./training-wizard-results \
-  --detector opencv-yunet \
-  --segmenter sam2-tiny \
-  --trainer sd15-lora \
-  --modifier sd15-inpaint-lowvram \
-  --trigger lf_person \
-  --preset balanced \
-  --low-vram
+likenessforge train-wizard ./authorised-photos validation.jpg ./outputs/training-wizard \
+  --detector opencv-yunet --segmenter soft-face \
+  --trainer sd15-lora --modifier sd15-inpaint-lowvram \
+  --trigger lf_person --preset quick --low-vram
 ```
 
-The trainer and validation modifier must use the same LoRA architecture family. For example, `sd15-lora` pairs with `sd15-inpaint-lowvram`, `sdxl-lora` with `sdxl-inpaint`, and `flux2-klein-lora` with a FLUX.2 Klein modifier.
+Trainer and validation modifier must match: `sd15-lora` with `sd15-inpaint-lowvram`, `sdxl-lora` with `sdxl-inpaint`, or `flux2-klein-lora` with either Klein modifier. Matching the family is an initial check; RasterMoves also verifies the adapter's exact target and run provenance.
 
-The sweep sizes are intentionally bounded because every candidate is a complete LoRA training run:
+Quick runs 3 trainings, Balanced 5 and Thorough 8. Variants change training length, rank, learning rate, face crop and background treatment. Every candidate gets its own prepared dataset, exported adapter and sidecar, metadata, and `validation-repair.png`. The root contains `training-comparison-face.png`, `training-comparison-full.png` and `training-wizard-results.json`. Training sweeps can consume substantial GPU time and disk; start with Quick.
 
-- **Quick:** 3 trainings — baseline, lower rank, and longer training.
-- **Balanced:** 5 trainings — adds higher rank and longer/lower-learning-rate variants.
-- **Thorough:** 8 trainings — also explores tighter identity crops, wider original-context crops, background treatment and a shorter/higher-learning-rate run.
+## Model storage and progress
 
-This can still take substantial GPU time and disk space. In particular, FLUX.2 Klein training remains a high-VRAM workload; use the Quick preset first and prefer the SD 1.5/SDXL trainers on smaller GPUs.
+![LikenessForge and RasterMoves project-local model and training storage](docs/model-storage.svg)
 
-Every candidate gets its own folder containing the prepared dataset, LoRA weights, training metadata and a `validation-repair.png` generated from the holdout photograph. The results root also contains:
+This diagram explains storage; it is not a screenshot or training-result claim.
 
-```text
-training-wizard-results/
-  candidate-01-baseline/
-    prepared-dataset/
-    lora/
-    likenessforge-training.json
-    validation-repair.png
-  candidate-02-low-rank/
-    ...
-  training-comparison-face.png
-  training-comparison-full.png
-  training-wizard-results.json
-```
+Set `LIKENESSFORGE_PROJECT_ROOT` to the owning project before starting an installed wheel. LikenessForge passes that project's `models/` path explicitly to RasterMoves. The integrated backend uses `models/diffusion-hub/` for its selected pipeline snapshots and project-local directories for GGUF and staged LoRA assets. Detector/segmenter and legacy Hugging Face assets remain under `models/huggingface/`. RasterMoves datasets, checkpoints and completed runs live in the sibling `training/` directory. Both `models/` and `training/` are private, ignored paths.
 
-`training-comparison-face.png` enlarges the same validation-face region for the original and every trained LoRA, while `training-comparison-full.png` shows the complete photograph. `training-wizard-results.json` records every training hyperparameter, LoRA path and fixed validation-repair setting so the preferred training can be reproduced exactly. The desktop **Training wizard** tab previews the face comparison when all candidate trainings finish.
+RasterMoves owns generation/training model acquisition, immutable revisions and integrity checks. LikenessForge forwards its progress messages through the shared `ModelProgress` callback and GUI log. Detector and segmenter downloads continue through `ModelStore`. CLI setup commands, GUI setup and runtime use those same owners. Status refreshes do not perform generation or download weights.
 
-### FLUX.2 Klein LoRA
+Keep framework caches under the same project, as the launchers and `examples/project-local-models.ps1` do. Existing model caches are preserved on upgrade. RasterMoves' file layout and pinned revisions differ from the old backend, so it may need another download; a pre-existing unrelated snapshot is not assumed equivalent. Keep private output directories beneath ignored `outputs/` or another deliberately private location.
 
-```bash
-likenessforge train-lora ./authorised-photos ./training/kieran-klein \
-  --detector opencv-yunet --segmenter sam2-tiny \
-  --trainer flux2-klein-lora --trigger lf_kieran --steps 1000
-```
+Review cache and training contents before cleanup. Removing `models/` requires reacquiring models and can break sidecar-bound adapters until the corresponding cache is restored. Removing `training/` removes private source copies, checkpoint state and the authentic run records required for trained-adapter validation. The migration does not delete either location.
 
-For genuinely low-VRAM local training, prefer `sd15-lora`; FLUX.2 Klein 4B training remains substantially more demanding than inference.
+On Windows, `scripts/prepare_windows_runtime.py` retains the existing narrowly scoped repair for Torch wheels missing `top_level.txt`. Run it without `--apply` to inspect the proposed module-name metadata; it does not modify model code or download weights.
+
+## Migration from 0.4.x
+
+| Existing configuration or asset | 0.5.0 behaviour |
+|---|---|
+| Built-in modifier/trainer names and old import paths | Kept as compatibility entry points; implementation delegates to RasterMoves |
+| Detector, segmenter, face selection, crops and final blend | Continue through the shared LikenessForge workflows |
+| Direct Diffusers inference and downloaded DreamBooth scripts | Removed from built-in routes; RasterMoves owns inference and training |
+| SD 1.5/SDXL identity LoRA | Compatible external safetensors are staged and validated; new trainings target repaint |
+| Old Klein Base/standard Diffusers LoRA | Not automatically converted; retrain with the matching RasterMoves Klein recipe |
+| Klein `guidance: 4`, strength, or text negative prompt | Use fixed guidance 1; omit strength and negative prompt |
+| Klein `bnb4` memory profile | Use `auto`/supported offload; the transformer is RasterMoves' Q5_K_S GGUF |
+| Extra identity references during repair | Unsupported by RasterMoves 0.8.1; use reference photos for training instead |
+| Trainer `--extra-arg` | No free-form Diffusers script invocation; configure supported RasterMoves settings |
+| Existing models, training data and output files | Preserved; no automatic deletion or weight conversion |
+
+Update the environment with `uv sync --extra all` after applying the source update. The dependency lock changes with the backend so GUI bootstrap, CLI and training install a compatible runtime together. Revisit old YAML options; the sample configuration pairs the SD 1.5 trainer and modifier and demonstrates the supported defaults.
+
+The full migration is source work until a matching LikenessForge release is published. Synthetic regression tests and offscreen GUI checks establish routing and validation behaviour. They do not establish GPU memory fit, real model inference or likeness quality.
 
 ## Configuration file
 
-See `examples/likenessforge.yaml`:
-
 ```bash
-likenessforge repair input.png output.png --config examples/likenessforge.yaml --face 1 --lora person.safetensors -v
+likenessforge repair input.png output.png \
+  --config examples/likenessforge.yaml --face 1 \
+  --lora person.safetensors -v
 ```
 
-Plugin settings can be strings or mappings with `name` and `options`.
-
-## Third-party/custom plugins
-
-Plugins can be distributed using Python entry points, or loaded directly without packaging:
-
-```bash
-likenessforge repair in.png out.png --modifier my_package.my_backend:MyModifier
-```
-
-Implement the relevant abstract class in `likenessforge.plugins.base`.
+Plugin selections may be strings or mappings with `name` and `options`. Existing custom plugin entry-point groups and `some.module:ClassName` loading remain available. Implement the relevant class in `likenessforge.plugins.base`. Built-in generation is routed through RasterMoves; explicitly installed third-party plugins retain responsibility for their own runtime and data handling.
 
 ## Debugging
 
-Verbose mode is deliberately exhaustive:
+`-v/--verbose` records the original, numbered face preview, full mask, face crop, crop mask, generated face and final composite, plus `trace.json`. Use `--debug-dir ./outputs/debug` to choose the trace root. The trace records plugin/model identity, face coordinates, crop size, seed, LoRA, inference and blending settings; RasterMoves diagnostics are attached where available. These files can contain complete portraits and local paths.
 
-```bash
-likenessforge repair in.png out.png ... -v --debug-dir ./debug
-```
+## Before every new workflow
 
-A run contains files similar to:
-
-```text
-debug/20261015T014500Z/
-  001-original.png
-  002-faces.png
-  003-full-face-mask.png
-  004-face-crop.png
-  005-face-crop-mask.png
-  006-generated-face.png
-  007-composited.png
-  trace.json
-```
-
-`trace.json` records the selected plugin/model, face index/coordinates, crop box, resolution, seed, LoRA, modifier options and blend settings.
+Check the latest stable official releases and the actual installed/imported versions. Do not infer runtime identity from a directory name or mutable development checkout. Read the selected versions' model requirements and current limitations. Follow the [DanceFlow release preflight](https://github.com/kieransimkin/DanceFlow/blob/main/docs/workflows/release-preflight.md), [capability references](https://github.com/kieransimkin/DanceFlow/blob/main/docs/capabilities/index.md) and [ecosystem guide](docs/ECOSYSTEM.md). Use applicable supported capabilities without expanding a task into unrelated downloads, training or publication.
 
 ## Tests and GitHub CI
 
-`.github/workflows/tests.yml` runs on pushes to `main`, pull requests and manual dispatch. It uses the official `astral-sh/setup-uv` action, exercises Python 3.10/3.12/3.13, runs the unit suite and an offscreen Qt GUI smoke test, runs Ruff, validates the Bash and PowerShell launchers, builds wheel/source distributions, and uploads the distributions as a workflow artifact. Model weights are **not** downloaded in CI.
-
-Local equivalent:
+The test/build workflow exercises the supported Python matrix, synthetic unit tests, offscreen Qt construction, Ruff, launcher checks, and wheel/source distribution validation. Tests must not download model weights or start the VibeFlow tray. Run:
 
 ```bash
 uv sync --extra gui --extra dev
-QT_QPA_PLATFORM=offscreen uv run pytest -q
+QT_QPA_PLATFORM=offscreen VIBEFLOW_AUTOSTART=0 uv run pytest -q
 uv run ruff check src tests scripts
 uv build
 uv run twine check --strict dist/*.whl dist/*.tar.gz
 uv run python scripts/validate_distribution.py dist
 ```
 
+Before test/build commands, probe the intended temporary directory for create, read, atomic rename and cleanup access as described in `AGENTS.md`. On Windows, focused tests can use `pwsh ./scripts/Invoke-Tests.ps1 <test-path> [...]`; the wrapper isolates its temporary state and rejects an omitted test selection. GitHub Actions owns the complete platform matrix. Model-backed GPU checks and physical desktop acceptance are separate evidence.
+
+Repository text uses LF through `.gitattributes`; declared binary media, archives, fonts and model formats remain byte-exact.
+
 ## Privacy and responsible use
 
-The supplied workflows process images locally; first-use model/helper downloads contact their upstream sources. Custom plugins may have different data handling. Verbose debug directories can contain complete portraits and local paths: review them before sharing. Do not commit private portraits or trained identity weights. Use likeness repair and identity training only on images/identities you are authorised to work with, and respect the licence/usage terms of every downloaded model.
+Built-in workflows process images locally. First-use model downloads contact their upstream sources. RasterMoves emits local VibeFlow bitmap events for generated working/inference/final crop stages; a connected tray can display or retain them in its history. These are RasterMoves face-crop results, not an independently reviewed final LikenessForge composite. `VIBEFLOW_AUTOSTART=0` prevents automatic tray launch but does not disable bitmap publication. Custom plugins may have different handling. Keep authorised portraits, identity weights, training runs, trace files and model tokens out of source and release artifacts. Review generated candidates before use and respect each model's terms. Preparing a repair does not approve publication.
 
 ## Contribute
 
-People and agents are welcome to inspect the available capabilities and suggest useful improvements. Reuse the plugin/workflow interfaces, reproduce a concrete gap, update README.md, add meaningful synthetic tests and a runnable example, then submit a [pull request to LikenessForge](https://github.com/kieransimkin/LikenessForge/pulls). Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) first. Explain why no worthwhile change is needed when the existing tool already meets the task.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md), use the existing plugin/workflow owners, include synthetic regression coverage and update the README for every behaviour change. Contribute via [LikenessForge pull requests](https://github.com/kieransimkin/LikenessForge/pulls). Shared inference/training engine changes belong in [RasterMoves](https://github.com/kieransimkin/RasterMoves), rather than a copied engine inside LikenessForge.
 
-Tagged releases run the test/build workflow before publishing immutable wheel/source distributions and SHA-256 checksums to GitHub. Package-registry publication is separate and is not claimed by a GitHub release. No model weights, trained identity LoRAs or private examples are distributed.
-
-
-## Reliable Python tests on Windows
-
-Run focused tests through `pwsh ./scripts/Invoke-Tests.ps1 <test-path> [...]`.
-The wrapper probes create/read/atomic-rename/delete access before collection,
-uses a unique per-run root beneath `%LOCALAPPDATA%/<project>/pytest-tmp` on
-Windows, redirects Python process temporary files, pytest's `--basetemp` and cache,
-then removes only that run's directory and restores the caller's environment.
-This avoids stale or sandbox-altered `%TEMP%\pytest-of-*` ACLs and prevents
-parallel checkouts from sharing a pytest root.
-
-Repository text is stored and checked out as LF through `.gitattributes`;
-declared binary media, archives, fonts and model formats remain byte-exact.
-
-An omitted test selection fails closed. Use `-FullSuite` only for an explicit
-release or whole-environment diagnostic; routine local work should select the
-affected tests, while GitHub Actions owns the complete platform matrix.
-
-This is a command-line environment-isolation contract, so screenshots or video
-would not add reliable evidence. The probe messages, selected test output and
-process exit code are the verification evidence.
+Tagged releases run validation before publishing immutable distributions and checksums to GitHub. Registry publication is separate. No model weights, trained identity LoRAs or private examples belong in those distributions.

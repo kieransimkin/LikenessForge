@@ -84,7 +84,7 @@ class TrainingRequest:
     rank: int = 16
     learning_rate: float = 1e-4
     gradient_accumulation_steps: int = 4
-    mixed_precision: str = "fp16"
+    mixed_precision: str = "auto"
     low_vram: bool = False
     extra_args: list[str] = field(default_factory=list)
 

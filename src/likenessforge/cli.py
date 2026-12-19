@@ -9,7 +9,12 @@ from pathlib import Path
 from PIL import Image
 
 from likenessforge import __version__
-from likenessforge.config import load_config
+from likenessforge.config import (
+    load_config,
+    modifier_negative_prompt,
+    validate_modifier_inputs,
+    validate_training_pair,
+)
 from likenessforge.debug import DebugSink
 from likenessforge.model_store import ModelStore
 from likenessforge.registry import create, describe_plugins
@@ -26,8 +31,24 @@ def _plugin(args, cfg, store, kind):
     name = getattr(args, kind, None) or getattr(cfg, kind).name
     opts = dict(getattr(cfg, kind).options)
     if kind == "modifier":
-        opts.setdefault("low_vram", getattr(args, "low_vram", None) or cfg.low_vram)
+        # train-wizard's --low-vram is a training boolean, not an inference profile.
+        inference_profile = getattr(args, "low_vram", None)
+        if not isinstance(inference_profile, str):
+            inference_profile = None
+        opts.setdefault("low_vram", inference_profile or cfg.low_vram)
+        opts.setdefault("progress_callback", lambda message: logging.getLogger("likenessforge").info(message))
     return create(kind, name, store, **opts)
+
+
+def _repair_inputs(args, cfg, modifier, parser, options=None):
+    negative = modifier_negative_prompt(modifier, cfg, args.negative_prompt)
+    try:
+        validate_modifier_inputs(
+            modifier, reference_images=getattr(args, "reference", []), negative_prompt=negative, options=options,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    return negative
 
 
 def _logging(verbose):
@@ -68,9 +89,9 @@ def build_parser():
     repair.add_argument("--segmenter")
     repair.add_argument("--modifier")
     repair.add_argument("--face", default="0", help="Face index from `faces`, or 'largest'")
-    repair.add_argument("--lora", help="Local LoRA path or Hugging Face LoRA repo")
+    repair.add_argument("--lora", help="Local .safetensors LoRA, LikenessForge training output or RasterMoves training reference")
     repair.add_argument("--lora-scale", type=float, default=1.0)
-    repair.add_argument("--reference", action="append", default=[], help="Optional identity reference image (repeatable)")
+    repair.add_argument("--reference", action="append", default=[], help="Legacy external-plugin option; RasterMoves uses the source crop. Train a LoRA from extra references.")
     repair.add_argument("--prompt")
     repair.add_argument("--negative-prompt")
     repair.add_argument("--crop-margin", type=float)
@@ -79,7 +100,7 @@ def build_parser():
     repair.add_argument("--steps", type=int)
     repair.add_argument("--guidance", type=float)
     repair.add_argument("--strength", type=float)
-    repair.add_argument("--low-vram", choices=["auto", "off", "cpu_offload", "bnb4"], default=None)
+    repair.add_argument("--low-vram", choices=["auto", "off", "cpu_offload", "sequential"], default=None)
 
     wizard = sub.add_parser("repair-wizard", help="Try a guided set of repair settings and build comparison sheets")
     _add_common(wizard)
@@ -89,13 +110,13 @@ def build_parser():
     wizard.add_argument("--segmenter")
     wizard.add_argument("--modifier")
     wizard.add_argument("--face", default="largest", help="Face index from `faces`, or 'largest'")
-    wizard.add_argument("--lora", help="Local LoRA path or Hugging Face LoRA repo")
-    wizard.add_argument("--reference", action="append", default=[], help="Optional identity reference image (repeatable)")
+    wizard.add_argument("--lora", help="Local .safetensors LoRA, LikenessForge training output or RasterMoves training reference")
+    wizard.add_argument("--reference", action="append", default=[], help="Legacy external-plugin option; RasterMoves uses the source crop. Train a LoRA from extra references.")
     wizard.add_argument("--preset", choices=["quick", "balanced", "thorough"], default="balanced")
     wizard.add_argument("--seed", type=int, default=0)
     wizard.add_argument("--prompt")
     wizard.add_argument("--negative-prompt")
-    wizard.add_argument("--low-vram", choices=["auto", "off", "cpu_offload", "bnb4"], default=None)
+    wizard.add_argument("--low-vram", choices=["auto", "off", "cpu_offload", "sequential"], default=None)
 
     train = sub.add_parser("train-lora", help="Crop/segment a face dataset and train a LoRA")
     _add_common(train)
@@ -111,7 +132,7 @@ def build_parser():
     train.add_argument("--rank", type=int, default=16)
     train.add_argument("--learning-rate", type=float, default=1e-4)
     train.add_argument("--low-vram", action="store_true")
-    train.add_argument("--extra-arg", action="append", default=[], help="Pass an extra argument to the trainer; repeatable")
+    train.add_argument("--extra-arg", action="append", default=[], help="Legacy external-trainer option; configure RasterMoves through plugins.trainer.options instead")
 
     train_wizard = sub.add_parser(
         "train-wizard",
@@ -216,16 +237,17 @@ def main(argv=None):
     if args.command == "repair":
         segmenter = _plugin(args, cfg, store, "segmenter")
         modifier = _plugin(args, cfg, store, "modifier")
+        options = {k: v for k, v in {"steps": args.steps, "guidance": args.guidance, "strength": args.strength}.items() if v is not None}
+        negative_prompt = _repair_inputs(args, cfg, modifier, parser, options)
         image = Image.open(args.image).convert("RGB")
         refs = [Image.open(p).convert("RGB") for p in args.reference]
-        options = {k: v for k, v in {"steps": args.steps, "guidance": args.guidance, "strength": args.strength}.items() if v is not None}
         workflow = RepairWorkflow(detector, segmenter, modifier, debug)
         result = workflow.repair(
             image=image,
             face_selector=args.face,
             lora=args.lora,
             prompt=args.prompt or cfg.prompt,
-            negative_prompt=args.negative_prompt or cfg.negative_prompt,
+            negative_prompt=negative_prompt,
             crop_margin=args.crop_margin if args.crop_margin is not None else cfg.crop_margin,
             feather=args.feather if args.feather is not None else cfg.feather,
             seed=args.seed,
@@ -243,6 +265,7 @@ def main(argv=None):
     if args.command == "repair-wizard":
         segmenter = _plugin(args, cfg, store, "segmenter")
         modifier = _plugin(args, cfg, store, "modifier")
+        negative_prompt = _repair_inputs(args, cfg, modifier, parser)
         image = Image.open(args.image).convert("RGB")
         refs = [Image.open(p).convert("RGB") for p in args.reference]
         output_dir = Path(args.output)
@@ -257,7 +280,7 @@ def main(argv=None):
             face_selector=args.face,
             lora=args.lora,
             prompt=args.prompt or cfg.prompt,
-            negative_prompt=args.negative_prompt or cfg.negative_prompt,
+            negative_prompt=negative_prompt,
             preset=args.preset,
             seed=args.seed,
             reference_images=refs,
@@ -272,11 +295,11 @@ def main(argv=None):
         segmenter = _plugin(args, cfg, store, "segmenter")
         trainer = _plugin(args, cfg, store, "trainer")
         modifier = _plugin(args, cfg, store, "modifier")
-        if trainer.info.lora_family != modifier.info.lora_family:
-            parser.error(
-                f"trainer {trainer.info.name} produces {trainer.info.lora_family}, but modifier "
-                f"{modifier.info.name} expects {modifier.info.lora_family}"
-            )
+        negative_prompt = _repair_inputs(args, cfg, modifier, parser)
+        try:
+            validate_training_pair(trainer, modifier)
+        except ValueError as exc:
+            parser.error(str(exc))
         validation = Image.open(args.validation).convert("RGB")
         output_dir = Path(args.output)
         training_workflow = TrainingWorkflow(detector, segmenter, trainer, debug)
@@ -297,7 +320,7 @@ def main(argv=None):
             seed=args.seed,
             low_vram=args.low_vram,
             prompt=args.prompt or cfg.prompt,
-            negative_prompt=args.negative_prompt or cfg.negative_prompt,
+            negative_prompt=negative_prompt,
             progress=progress,
         )
         print(run.comparison_face_path)

@@ -9,7 +9,8 @@ spec.loader.exec_module(validator)
 
 
 @pytest.mark.parametrize("name", ["models/model.bin", "outputs/portrait.png", "identity.safetensors",
-                                 "private/photo.jpg", "docs/portrait.png", "../escape.py", "C:/private.txt"])
+                                 "private/photo.jpg", "docs/portrait.png", "../escape.py", "C:/private.txt",
+                                 "training/subject/run.json", "adapter.safetensors.rastermoves.json"])
 def test_distribution_rejects_private_or_unsafe_members(name):
     with pytest.raises(AssertionError):
         validator.check_paths([name])

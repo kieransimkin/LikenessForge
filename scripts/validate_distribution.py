@@ -31,8 +31,10 @@ def check_paths(names: list[str]) -> None:
         path = PurePosixPath(name)
         assert not path.is_absolute() and ".." not in path.parts, "Unsafe archive member"
         assert "\\" not in name and ":" not in name, "Nonportable archive member"
-        blocked = {"models", "outputs", "loras", "likenessforge-debug", ".venv", ".env", ".git"}
+        blocked = {"models", "outputs", "training", "loras", "likenessforge-debug", ".venv", ".env", ".git",
+                   ".test-tmp", ".pytest-tmp"}
         assert not blocked.intersection(part.lower() for part in path.parts), "Private/cache path packaged"
+        assert not name.endswith(".rastermoves.json"), "Private training provenance packaged"
         assert path.suffix.lower() not in {".safetensors", ".ckpt", ".pt", ".pth", ".jpg", ".jpeg"}, "Private image or weights packaged"
         if path.suffix.lower() in {".png", ".webp", ".bmp", ".tif", ".tiff"}:
             assert path.name in {"logo.png", "logo-monochrome.png"} and path.parent.parts[-2:] == ("docs", "branding"), "Unreviewed image packaged"

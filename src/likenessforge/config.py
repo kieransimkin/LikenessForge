@@ -29,6 +29,49 @@ class ForgeConfig:
         "lighting, skin texture, hair, camera perspective and surrounding image"
     )
     negative_prompt: str = "different person, distorted face, asymmetry, extra eyes, waxy skin"
+    _explicit_negative_prompt: bool = field(default=False, init=False, repr=False)
+
+
+def modifier_negative_prompt(modifier, config: ForgeConfig, supplied: str | None = None) -> str:
+    """Use model defaults without discarding an explicitly configured prompt."""
+    if supplied is not None:
+        return supplied
+    if config._explicit_negative_prompt or getattr(modifier, "supports_negative_prompt", True):
+        return config.negative_prompt
+    return ""
+
+
+def validate_modifier_inputs(modifier, *, reference_images=None, negative_prompt=None, options=None) -> None:
+    """Reject unsupported inputs before detection, segmentation or generation starts.
+
+    Capability defaults preserve the existing contract for external modifiers.
+    RasterMoves adapters declare their supported inputs explicitly.
+    """
+    if reference_images and not getattr(modifier, "supports_reference_images", True):
+        raise ValueError(
+            "RasterMoves 0.8.1 uses the source face crop and does not accept extra identity reference images. "
+            "Use these photographs to train a likeness LoRA, then select that LoRA for repair."
+        )
+    if negative_prompt and not getattr(modifier, "supports_negative_prompt", True):
+        raise ValueError("The selected RasterMoves model does not support a negative prompt; leave it empty.")
+    if (options or {}).get("strength") is not None and not getattr(modifier, "supports_strength", True):
+        raise ValueError("The selected RasterMoves model uses reference conditioning; inpaint strength does not apply.")
+
+
+def validate_training_pair(trainer, modifier) -> None:
+    """Reject a known incompatible training/validation pair before training."""
+    if trainer.info.lora_family != modifier.info.lora_family:
+        raise ValueError(
+            f"trainer family {trainer.info.lora_family!r} does not match validation modifier family "
+            f"{modifier.info.lora_family!r}"
+        )
+    trainer_model = getattr(trainer, "raster_model", getattr(trainer, "model", None))
+    modifier_model = getattr(modifier, "raster_model", None)
+    if trainer_model and modifier_model and trainer_model != modifier_model:
+        raise ValueError(
+            f"RasterMoves trainer model {trainer_model!r} does not match validation model {modifier_model!r}. "
+            "Choose matching training and repair models."
+        )
 
 
 def _selection(value: Any, default: str) -> PluginSelection:
@@ -51,7 +94,10 @@ def load_config(path: str | Path | None) -> ForgeConfig:
     elif p.suffix.lower() == ".json":
         data = json.loads(p.read_text(encoding="utf-8"))
     elif p.suffix.lower() == ".toml":
-        import tomllib
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # Python 3.10 remains supported.
+            import tomli as tomllib
 
         data = tomllib.loads(p.read_text(encoding="utf-8"))
     else:
@@ -64,4 +110,5 @@ def load_config(path: str | Path | None) -> ForgeConfig:
     for key in ("low_vram", "crop_margin", "feather", "blend", "prompt", "negative_prompt"):
         if key in data:
             setattr(cfg, key, data[key])
+    cfg._explicit_negative_prompt = "negative_prompt" in data
     return cfg

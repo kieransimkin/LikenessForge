@@ -10,6 +10,8 @@ build/
 likenessforge-debug/
 models/
 outputs/
+training/
+*.rastermoves.json
 *.safetensors
 *.ckpt
 *.pt
@@ -19,3 +21,4 @@ outputs/
 # Local test scratch is never source or release evidence.
 .pytest_cache/
 .test-tmp/
+.pytest-tmp/

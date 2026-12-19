@@ -9,8 +9,8 @@ People and agents should consider the full ecosystem, use all capabilities that 
 
 ## Plan the useful handoffs
 
-- **Choose the workflow:** Use explicit face indexing and detector/segmenter/modifier/trainer plugins in the shared CLI or desktop GUI. Use repair and repair-wizard comparisons for authorised references.
-- **Prepare training:** Inspect dataset/holdout preparation, train/train-wizard, selected revisions, LoRA settings and real low-VRAM/offload limits. Training is conditional on an actual identity task.
+- **Choose the workflow:** Use explicit face indexing and detector/segmenter/modifier/trainer plugins in the shared CLI or desktop GUI. RasterMoves 0.8.1 performs all built-in generation and training. Repair and repair-wizard use the source crop and optional compatible identity LoRA; additional inference reference images are unsupported by the pinned backend.
+- **Prepare training:** Inspect dataset/holdout preparation, train/train-wizard, selected revisions, LoRA settings and real low-VRAM/offload limits. Retain the exported adapter, RasterMoves sidecar and original dataset/run. Training is conditional on an actual identity task.
 - **Review candidates:** Keep originals, identity references/weights, intermediate traces and candidate sheets controlled. Model progress and pipeline completion do not replace likeness/full-composition review.
 
 

@@ -94,6 +94,11 @@ class ModelStore:
     def set_progress_callback(self, callback: ProgressCallback | None) -> None:
         self.progress_callback = callback
 
+    @property
+    def rastermoves_cache(self) -> Path:
+        """Use this project's models and sibling training directory in RasterMoves."""
+        return self.root
+
     def resolve_local_or_hf(self, value: str | Path) -> Path:
         """Resolve an existing local asset or cache a Hugging Face repository project-locally."""
         local = Path(value).expanduser()

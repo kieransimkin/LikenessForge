@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from likenessforge.config import validate_modifier_inputs, validate_training_pair
 from likenessforge.debug import DebugSink
 from likenessforge.image_ops import (
     annotate_faces,
@@ -112,16 +113,16 @@ def wizard_variants(modifier_name: str, preset: str = "balanced") -> list[Wizard
     is_flux = modifier_name.startswith("flux2-")
     if is_flux:
         variants = [
-            WizardVariant("tight-natural", 0.34, 0.85, 0, 18, 2, 0.82, {"steps": 4, "guidance": 3.2}),
-            WizardVariant("balanced", 0.52, 0.95, 0, 28, 4, 0.92, {"steps": 4, "guidance": 4.0}),
-            WizardVariant("wide-context", 0.78, 1.00, 0, 36, 5, 0.96, {"steps": 4, "guidance": 4.0}),
-            WizardVariant("identity-strong", 0.55, 1.15, 1, 30, 4, 1.00, {"steps": 5, "guidance": 4.6}),
-            WizardVariant("original-preserving", 0.44, 1.05, 2, 46, 3, 0.72, {"steps": 4, "guidance": 3.6}),
-            WizardVariant("soft-wide", 0.88, 0.90, 3, 54, 7, 0.80, {"steps": 5, "guidance": 3.8}),
-            WizardVariant("tight-strong", 0.28, 1.20, 4, 22, 2, 0.88, {"steps": 5, "guidance": 4.8}),
-            WizardVariant("wide-strong", 0.95, 1.10, 5, 40, 6, 0.90, {"steps": 6, "guidance": 4.4}),
-            WizardVariant("soft-identity", 0.64, 1.25, 6, 62, 8, 0.68, {"steps": 6, "guidance": 4.2}),
-            WizardVariant("alternate-seed", 0.52, 1.00, 7, 34, 4, 0.94, {"steps": 6, "guidance": 4.0}),
+            WizardVariant("tight-natural", 0.34, 0.85, 0, 18, 2, 0.82, {"steps": 4, "guidance": 1.0}),
+            WizardVariant("balanced", 0.52, 0.95, 0, 28, 4, 0.92, {"steps": 4, "guidance": 1.0}),
+            WizardVariant("wide-context", 0.78, 1.00, 0, 36, 5, 0.96, {"steps": 4, "guidance": 1.0}),
+            WizardVariant("identity-strong", 0.55, 1.15, 1, 30, 4, 1.00, {"steps": 5, "guidance": 1.0}),
+            WizardVariant("original-preserving", 0.44, 1.05, 2, 46, 3, 0.72, {"steps": 4, "guidance": 1.0}),
+            WizardVariant("soft-wide", 0.88, 0.90, 3, 54, 7, 0.80, {"steps": 5, "guidance": 1.0}),
+            WizardVariant("tight-strong", 0.28, 1.20, 4, 22, 2, 0.88, {"steps": 5, "guidance": 1.0}),
+            WizardVariant("wide-strong", 0.95, 1.10, 5, 40, 6, 0.90, {"steps": 6, "guidance": 1.0}),
+            WizardVariant("soft-identity", 0.64, 1.25, 6, 62, 8, 0.68, {"steps": 6, "guidance": 1.0}),
+            WizardVariant("alternate-seed", 0.52, 1.00, 7, 34, 4, 0.94, {"steps": 6, "guidance": 1.0}),
         ]
     else:
         variants = [
@@ -279,6 +280,13 @@ class RepairWorkflow:
             reference_images=reference_images or [],
             options=modifier_options or {},
         )
+        validate_modifier_inputs(
+            self.modifier, reference_images=request.reference_images,
+            negative_prompt=request.negative_prompt, options=request.options,
+        )
+        validator = getattr(self.modifier, "validate_request", None)
+        if callable(validator):
+            validator(request)
         self.debug.step(
             "modify_face",
             modifier=self.modifier.info.name,
@@ -289,6 +297,9 @@ class RepairWorkflow:
             options=request.options,
         )
         generated = self.modifier.modify(request).convert("RGB")
+        report = getattr(self.modifier, "last_report", None)
+        if isinstance(report, dict):
+            self.debug.step("generation_report", candidate=debug_prefix or None, report=report)
         self.debug.image(f"{debug_prefix}-generated-face" if debug_prefix else "generated-face", generated)
 
         self.debug.step(
@@ -324,6 +335,10 @@ class RepairWorkflow:
         reference_images: list[Image.Image] | None = None,
         modifier_options: dict | None = None,
     ) -> Image.Image:
+        validate_modifier_inputs(
+            self.modifier, reference_images=reference_images,
+            negative_prompt=negative_prompt, options=modifier_options,
+        )
         image, face, full_mask = self._prepare_subject(image, face_selector)
         return self._repair_prepared(
             image,
@@ -355,6 +370,9 @@ class RepairWorkflow:
         progress: WizardProgress | None = None,
     ) -> WizardRun:
         """Run a bounded repair sweep and emit original-vs-result comparison sheets."""
+        validate_modifier_inputs(
+            self.modifier, reference_images=reference_images, negative_prompt=negative_prompt,
+        )
         output_dir.mkdir(parents=True, exist_ok=True)
         image, face, full_mask = self._prepare_subject(image, face_selector)
         variants = wizard_variants(self.modifier.info.name, preset)
@@ -563,12 +581,9 @@ class TrainingWorkflow:
         progress: WizardProgress | None = None,
     ) -> TrainingWizardRun:
         """Train several LoRAs, validate each identically, and emit visual comparison sheets."""
+        validate_training_pair(self.trainer, repair_workflow.modifier)
+        validate_modifier_inputs(repair_workflow.modifier, negative_prompt=negative_prompt)
         output_dir.mkdir(parents=True, exist_ok=True)
-        if self.trainer.info.lora_family != repair_workflow.modifier.info.lora_family:
-            raise ValueError(
-                f"trainer family {self.trainer.info.lora_family!r} does not match validation modifier family "
-                f"{repair_workflow.modifier.info.lora_family!r}"
-            )
         sources = list(_training_sources(source_dir))
         if not sources:
             raise RuntimeError("No training reference images were supplied")
@@ -581,6 +596,16 @@ class TrainingWorkflow:
             for variant in wizard_variants(repair_workflow.modifier.info.name, "quick")
             if variant.name == "balanced"
         )
+        validator = getattr(repair_workflow.modifier, "validate_request", None)
+        if callable(validator):
+            prepared = prepare_face_crop(
+                validation_image, validation_mask, validation_face,
+                repair_workflow.modifier.preferred_size, repair_variant.crop_margin,
+            )
+            validator(ModifyRequest(
+                image=prepared.crop_image, mask=prepared.crop_mask, prompt=prompt,
+                negative_prompt=negative_prompt, seed=seed, options=dict(repair_variant.options),
+            ))
 
         candidates: list[TrainingWizardCandidate] = []
         validation_results: list[Image.Image] = []
