@@ -439,3 +439,24 @@ def test_gui_rejects_output_alias_of_reference_before_worker(monkeypatch, tmp_pa
     finally:
         window.close()
         app.processEvents()
+
+
+def test_worker_status_uses_elapsed_time_and_clears_after_finish(monkeypatch):
+    from likenessforge.gui import app as gui
+    app = QApplication.instance() or QApplication([])
+    window = LikenessForgeWindow()
+    marker = object()
+    try:
+        monkeypatch.setattr(gui.time, "monotonic", lambda: 120.0)
+        window._workers.add(marker)
+        window._worker_started[marker] = 100.0
+        window._worker_timer.start()
+        window._refresh_worker_status()
+        assert "1 active task(s)" in window.statusBar().currentMessage()
+        assert "20s" in window.statusBar().currentMessage()
+        window._worker_finished(marker)
+        assert not window._worker_timer.isActive()
+        assert window.statusBar().currentMessage() == ""
+    finally:
+        window.close()
+        app.processEvents()
