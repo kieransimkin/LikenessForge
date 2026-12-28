@@ -4,12 +4,13 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -1113,6 +1114,10 @@ class LikenessForgeWindow(QMainWindow):
         self.resize(1180, 920)
         self.setAcceptDrops(True)
         self._workers: set[TaskThread] = set()
+        self._worker_started: dict[TaskThread, float] = {}
+        self._worker_timer = QTimer(self)
+        self._worker_timer.setInterval(1000)
+        self._worker_timer.timeout.connect(self._refresh_worker_status)
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -1224,9 +1229,25 @@ class LikenessForgeWindow(QMainWindow):
         else:
             event.ignore()
 
+    def _refresh_worker_status(self) -> None:
+        if not self._worker_started:
+            self._worker_timer.stop()
+            self.statusBar().clearMessage()
+            return
+        elapsed = max(0, int(time.monotonic() - min(self._worker_started.values())))
+        self.statusBar().showMessage(f"{len(self._worker_started)} active task(s) | oldest running: {elapsed}s")
+
+    def _worker_finished(self, worker: TaskThread) -> None:
+        self._workers.discard(worker)
+        self._worker_started.pop(worker, None)
+        self._refresh_worker_status()
+
     def _start_worker(self, function, on_result=None, on_error=None, message_target=None) -> TaskThread:
         worker = TaskThread(function, self)
         self._workers.add(worker)
+        self._worker_started[worker] = time.monotonic()
+        self._refresh_worker_status()
+        self._worker_timer.start()
         worker.model_event.connect(self.models.handle_model_event)
         if message_target:
             worker.message.connect(message_target.appendPlainText)
@@ -1236,7 +1257,7 @@ class LikenessForgeWindow(QMainWindow):
             worker.failed.connect(on_error)
         else:
             worker.failed.connect(self._show_error)
-        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        worker.finished.connect(lambda w=worker: self._worker_finished(w))
         worker.finished.connect(worker.deleteLater)
         worker.start()
         return worker
