@@ -360,3 +360,7 @@ Built-in workflows process images locally. First-use model downloads contact the
 Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md), use the existing plugin/workflow owners, include synthetic regression coverage and update the README for every behaviour change. Contribute via [LikenessForge pull requests](https://github.com/kieransimkin/LikenessForge/pulls). Shared inference/training engine changes belong in [RasterMoves](https://github.com/kieransimkin/RasterMoves), rather than a copied engine inside LikenessForge.
 
 Tagged releases run validation before publishing immutable distributions and checksums to GitHub. Registry publication is separate. No model weights, trained identity LoRAs or private examples belong in those distributions.
+
+### Operation progress
+
+The desktop status bar reports the number of active tasks and oldest elapsed time even while a model backend is quiet; existing model/step progress remains visible. The timer stops when the final worker finishes.
